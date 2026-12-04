@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -22,6 +23,7 @@ namespace {
 
 constexpr std::size_t MaximumTails = 256;
 constexpr std::uint64_t MaximumPeriodSeconds = 86400;
+constexpr auto LedgerPollPeriod = std::chrono::milliseconds(20);
 
 void line(const char* format, ...) {
     char text[512];
@@ -256,6 +258,7 @@ void Driver::stopQueueCensus() {
     thread.join();
     if (QueueCensusEnabled()) LibcUnregisterFailureReport_nid_no_patch(censusFailureReport);
     try {
+        if (LabelLedgerEnabled()) PollLabelLedger();
         if (QueueCensusEnabled()) reportQueueCensus("at shutdown", false);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[queue-census] the report at shutdown failed: %s\n", error.what());
@@ -265,13 +268,15 @@ void Driver::stopQueueCensus() {
 void Driver::runQueueCensus() {
     NameDriverThread("queue census");
     const auto period = QueueCensusPeriod();
+    const bool ledger = LabelLedgerEnabled();
     char reason[48];
     std::snprintf(reason, sizeof(reason), "every %lld s", static_cast<long long>(period.count()));
     auto due = std::chrono::steady_clock::now() + period;
     std::unique_lock lock(censusMutex);
-    while (!censusChanged.wait_for(lock, period, [&] { return censusStopping; })) {
+    while (!censusChanged.wait_for(lock, ledger ? std::chrono::duration_cast<std::chrono::milliseconds>(LedgerPollPeriod) : std::chrono::duration_cast<std::chrono::milliseconds>(period), [&] { return censusStopping; })) {
         lock.unlock();
         try {
+            if (ledger) PollLabelLedger();
             if (period.count() != 0 && std::chrono::steady_clock::now() >= due) {
                 due += period;
                 reportQueueCensus(reason, false);

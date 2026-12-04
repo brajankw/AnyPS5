@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/QueueCensus.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include <array>
@@ -166,6 +167,42 @@ void CensusFlipKinds() {
     Check(!census.flip && census.segments == 0, "an empty queue has no segments");
 }
 
+void Ledger() {
+    using namespace AgcDriver::DriverDetail;
+    const auto range = ParseLabelLedgerRange("0x10-ff");
+    Check(range.has_value() && range->low == 0x10 && range->high == 0xff, "a hex range parses with or without 0x");
+    bool threw = false;
+    try {
+        ParseLabelLedgerRange("20-10");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Check(threw, "a reversed range is refused");
+    Check(LabelLedgerEnabled(), "the ledger reads APS5_TRACE_LABEL_RANGE");
+    Stream stream;
+    stream.Draw();
+    const auto inside = stream.WriteData(&labelA, 5);
+    stream.WriteData(&outside, 6);
+    const auto hits = LedgerScan(stream.words);
+    Check(hits.size() == 1 && hits[0].offset == inside && hits[0].value == 5, "only label writes in the range are queued");
+    const std::array<std::size_t, 1> flips{3};
+    LedgerQueued(0, 11, hits, flips, false);
+    LedgerReached(0, 11, inside, std::span(stream.words).subspan(inside, 5));
+    LedgerReached(0, 11, inside + 5, std::span(stream.words).subspan(inside + 5, 5));
+    labelA = 0;
+    const std::uint32_t five = 5;
+    LedgerStored(0, reinterpret_cast<std::uintptr_t>(&labelA), std::as_bytes(std::span(&five, 1)));
+    LedgerStored(0, reinterpret_cast<std::uintptr_t>(&outside), std::as_bytes(std::span(&five, 1)));
+    Check(PollLabelLedger() == 0, "a store not yet in memory is not observed");
+    labelA = 5;
+    Check(PollLabelLedger() == 1, "the store is observed once memory holds its value");
+    Check(PollLabelLedger() == 0, "an observed store is observed once");
+    LedgerFlip("test flip %u", 1u);
+    const auto totals = LabelLedgerCounts();
+    Check(totals.queued == 1 && totals.reached == 1 && totals.stored == 1 && totals.observed == 1, "each phase is recorded once for the label in the range");
+    Check(totals.flips == 2, "the queued flip and the flip line are counted");
+}
+
 }
 
 int main() {
@@ -180,6 +217,7 @@ int main() {
 #endif
     CensusThroughRewind();
     CensusFlipKinds();
+    Ledger();
     if (reinterpret_cast<std::uintptr_t>(&outside) >= low && reinterpret_cast<std::uintptr_t>(&outside) <= high) {
         std::fprintf(stderr, "FAIL: the out-of-range label landed inside the range\n");
         return 1;
