@@ -41,10 +41,16 @@ namespace ShaderRecompiler {
         std::optional<MeshTargetLimits> mesh;
         std::optional<TessellationTargetLimits> tessellation;
         std::unique_ptr<DeserializedGraphicsCompileContext> graphicsStorage;
+        std::optional<std::uint32_t> runtimeGraphicsFields;
+        std::optional<bool> runtimeDescriptorFields;
         RecompileRequest request{};
     };
 
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 65u;
+    inline constexpr std::uint32_t GraphicsFieldsRequestVersion = 66u;
+    inline constexpr std::uint32_t RuntimeGraphicsFieldsOff = 0u;
+    inline constexpr std::uint32_t RuntimeGraphicsFieldsAll = 1u;
+    inline constexpr std::uint32_t RuntimeGraphicsFieldsStride = 2u;
 
     class RequestSerializer {
     public:
