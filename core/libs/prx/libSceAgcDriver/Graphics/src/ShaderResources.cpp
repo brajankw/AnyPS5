@@ -532,6 +532,8 @@ std::list<CachedTexture>::iterator findSampledEntry(TextureCache& cache, VkDevic
 // pending read is a snapshot compare or read made while recorded work still wrote the surface (the
 // flush hook may find that work already signaled, so this bounds the hook syncs from above; the
 // [hooksync] line attributes the actual waits).
+enum class LiveTableReason : std::size_t { NoProof, Dcc, DepthCopy, StorageView, Untracked, LookupFailed, Count };
+
 struct TextureCounters {
     std::atomic<std::uint64_t> fromStorage{0};
     std::atomic<std::uint64_t> snapshots{0};
@@ -551,6 +553,7 @@ struct TextureCounters {
     std::atomic<std::uint64_t> tableEntryMemoHits{0};
     std::atomic<std::uint64_t> tablesReplayed{0};
     std::atomic<std::uint64_t> tablesResolved{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(LiveTableReason::Count)> tableLiveReasons{};
     std::atomic<std::uint64_t> tableWritesKept{0};
     std::atomic<std::uint64_t> tableWritesMade{0};
     std::atomic<std::uint64_t> variantSurfaces{0};
@@ -597,6 +600,9 @@ void reportTextureCounters() {
     const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
     AgcDriver::ProfilePrint_nid_no_patch("[textures] sampled created: %llu from storage images, %llu cleared on the GPU, %llu uploaded on the GPU from host imports, %llu snapshots (%llu snapshot reads over recorded writes inside cachedTexture, %llu storage-path fallbacks); stage-A records %llu: %llu fast hits, %llu full lookups; storage images %llu hits, %llu created, %llu own-object refreshes; image tables %llu reused (%llu found cached by the entry memo), %llu resolved; dynamic-resolution variants: %llu surfaces, %llu entries substituted, %llu entries rejected; %llu one-layer 2D array entries bound to the 2D texture of their surface; untracked snapshots %llu kept by the write-watch hint, %llu compared; views kept through a pending alias: %llu lookups, %llu revalidations\n", count(counters.fromStorage), count(counters.cleared), count(counters.imported), count(counters.snapshots), count(counters.pendingReads), count(counters.storageFallbacks), count(counters.records), count(counters.fastHits), count(counters.fastMisses), count(counters.storageHits), count(counters.storageCreated), count(counters.ownRefreshes), count(counters.tablesReused), count(counters.tableEntryMemoHits), count(counters.tablesResolved), count(counters.variantSurfaces), count(counters.variantSubstituted), count(counters.variantRejected), count(counters.arrayViewsShared), count(counters.untrackedKept), count(counters.untrackedCompared), count(counters.aliasViews), count(counters.aliasRefreshes));
     AgcDriver::ProfilePrint_nid_no_patch("[textures] page digests: %llu snapshots made as page digests, %llu snapshot compares against page digests\n", count(counters.digested), count(counters.digestCompares));
+    const auto live = [&](LiveTableReason reason) { return count(counters.tableLiveReasons[static_cast<std::size_t>(reason)]); };
+    AgcDriver::ProfilePrint_nid_no_patch("[textures] image-table lookups by reason: no proof %llu, DCC %llu, depth copy %llu, storage view %llu, untracked memory %llu, lookup failed %llu\n",
+        live(LiveTableReason::NoProof), live(LiveTableReason::Dcc), live(LiveTableReason::DepthCopy), live(LiveTableReason::StorageView), live(LiveTableReason::Untracked), live(LiveTableReason::LookupFailed));
 }
 
 // What the sampled-texture lookups on this thread proved their returned objects current against,
@@ -2705,6 +2711,7 @@ struct ReusedTableElement {
     std::uint32_t representative = NoRepresentative;
     GuestTextureResource representativeResource{};
     bool partner = false;
+    LiveTableReason liveReason = LiveTableReason::NoProof;
 };
 
 struct ReusedTable {
@@ -7092,6 +7099,10 @@ void ShaderResources::resolveImageTables() {
     const auto none = [](const std::array<std::size_t, 2>& set) { return set[0] == std::numeric_limits<std::size_t>::max() && set[1] == std::numeric_limits<std::size_t>::max(); };
     if (none(tableBindings) && none(storageTableBindings)) return;
     auto& counters = TextureCounts();
+    const bool reportLive = TextureCountersReported();
+    const auto noteLive = [&](LiveTableReason reason) {
+        if (reportLive) counters.tableLiveReasons[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+    };
     for (std::size_t set = 0; set < tableBindings.size(); ++set) {
         if (storageTableBindings[set] != std::numeric_limits<std::size_t>::max()) bindings[storageTableBindings[set]].imageAllocations.assign(std::min(tableElements[set], StorageTableCapacity(context)), std::numeric_limits<std::size_t>::max());
         if (tableBindings[set] != std::numeric_limits<std::size_t>::max()) bindings[tableBindings[set]].imageAllocations.assign(std::min(tableElements[set], context.imageTableCapacity), std::numeric_limits<std::size_t>::max());
@@ -7293,6 +7304,7 @@ void ShaderResources::resolveImageTables() {
                         reused->bound[element] = resolveLive(element, words);
                     }
                 } else if (entry.live) {
+                    noteLive(entry.liveReason);
                     auto message = resolveLive(element, words);
                     if (!replay) reused->bound[element] = std::move(message);
                 } else {
@@ -7468,6 +7480,7 @@ void ShaderResources::resolveImageTables() {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
+                noteLive(LiveTableReason::LookupFailed);
                 if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
                 continue;
             }
@@ -7481,7 +7494,16 @@ void ShaderResources::resolveImageTables() {
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
                 } else {
-                    record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
+                    auto& live = record(element);
+                    live.live = true;
+                    live.firstLayer = firstLayer;
+                    if (reportLive && looked != nullptr && looked->object == texture.get()) {
+                        if (looked->keys != DccKeys::Uncompressed || sampled.resource.dccAddress != 0) live.liveReason = LiveTableReason::Dcc;
+                        else if (texture != nullptr && texture->IsDepthCopy()) live.liveReason = LiveTableReason::DepthCopy;
+                        else if (looked->source != nullptr) live.liveReason = LiveTableReason::StorageView;
+                        else if (looked->generation == 0) live.liveReason = LiveTableReason::Untracked;
+                    }
+                    noteLive(live.liveReason);
                 }
             }
             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
