@@ -52,6 +52,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
+#include "prx/libSceAgcDriver/BootFeatureSwitches.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
@@ -269,6 +270,25 @@ void DumpDeviceFaultVendorBinary(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fa
 APS5_RUN_REPORT_COMPONENT("libSceAgcDriver")
 
 namespace {
+
+#ifndef _WIN32
+struct BootFeatureCapture {
+    std::vector<std::string> environment;
+    std::vector<std::string> redactions;
+    bool available = false;
+};
+
+const BootFeatureCapture bootFeatureCapture = [] {
+    BootFeatureCapture capture;
+    try {
+        capture.environment = BootFeatureEnvironment();
+        capture.redactions = SystemHostSources().redactions();
+        capture.available = true;
+    } catch (...) {
+    }
+    return capture;
+}();
+#endif
 
 class RdnaProbeShaders {
 public:
@@ -2886,6 +2906,28 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
     state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
+    static std::once_flag bootFeatures;
+    std::call_once(bootFeatures, [] {
+        try {
+#ifdef _WIN32
+            const auto environment = BootFeatureEnvironment();
+            const auto redactions = SystemHostSources().redactions();
+#else
+            if (!bootFeatureCapture.available) {
+                std::fputs("[features] environment capture failed\n", stderr);
+                return;
+            }
+            const auto& environment = bootFeatureCapture.environment;
+            const auto& redactions = bootFeatureCapture.redactions;
+#endif
+            const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions,
+                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY});
+            if (std::fwrite(manifest.data(), 1, manifest.size(), stderr) != manifest.size() || std::fflush(stderr) != 0)
+                std::fputs("[features] manifest write failed\n", stderr);
+        } catch (...) {
+            std::fputs("[features] manifest failed\n", stderr);
+        }
+    });
     if (!compileOnly) {
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();

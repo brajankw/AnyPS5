@@ -720,7 +720,7 @@ def listed(path, prefixes=PREFIXES):
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    return set(re.findall(r'^[ \t]*"(' + _name(prefixes) + r')",[ \t]*$', text, re.M))
+    return set(re.findall(r'^[ \t]*\{"(' + _name(prefixes) + r')",[ \t]*"[^"\n]*"\},[ \t]*$', text, re.M))
 
 
 def check_header(found, header, prefixes, out):

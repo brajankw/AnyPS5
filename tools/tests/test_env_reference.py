@@ -337,14 +337,14 @@ class EnvReferenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             header = Path(directory) / "Names.hpp"
             for rows, code, text in (
-                    (['    "ANYPS5_B",', '\t"APS5_A",'], 0, "2 name(s), all listed\n"),
-                    (['    "APS5_A",'], 1, f"error: ANYPS5_B is read at core/B.cpp:2 but is not listed in {header}\n"
+                    (['    {"ANYPS5_B", "string"},', '\t{"APS5_A", "presence"},', '    "APS5_BARE",'], 0, "2 name(s), all listed\n"),
+                    (['    {"APS5_A", "string"},'], 1, f"error: ANYPS5_B is read at core/B.cpp:2 but is not listed in {header}\n"
                                          "1 name(s) unlisted, 0 listed but not read\n"),
-                    (['    "APS5_A",', '    "ANYPS5_B",', '    "APS5_GONE",'], 1,
+                    (['    {"APS5_A", "string"},', '    {"ANYPS5_B", "integer"},', '    {"APS5_GONE", "path"},'], 1,
                      f"error: APS5_GONE is listed in {header} but the code does not read it\n"
                      "0 name(s) unlisted, 1 listed but not read\n")):
                 with self.subTest(rows=rows):
-                    header.write_text("inline constexpr const char* Names[] = {\n" + "\n".join(rows) + "\n};\n", encoding="utf-8")
+                    header.write_text("inline constexpr BootFeatureSwitch Names[] = {\n" + "\n".join(rows) + "\n};\n", encoding="utf-8")
                     out = io.StringIO()
                     self.assertEqual((env_reference.check_header(found, header, BOTH, out), out.getvalue()), (code, text))
             out = io.StringIO()
