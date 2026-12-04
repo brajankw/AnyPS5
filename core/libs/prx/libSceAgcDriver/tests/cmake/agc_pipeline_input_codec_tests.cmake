@@ -14,7 +14,7 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-    foreach(mode compute_input)
+    foreach(mode compute_input graphics_input)
         string(REPLACE "_" "-" argument ${mode})
         set(test agc_driver_pipeline_journal_${mode})
         add_test(NAME ${test} COMMAND agc_driver_pipeline_journal_tests --${argument})
