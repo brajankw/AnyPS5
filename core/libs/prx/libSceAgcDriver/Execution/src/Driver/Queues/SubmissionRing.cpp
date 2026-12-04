@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/FrameWaits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -512,6 +513,7 @@ void StallWatch::Check(const char* waiter, std::uint64_t value, std::unique_lock
         char detail[96];
         std::snprintf(detail, sizeof(detail), "this wait began %lld ms ago", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(now - began).count()));
         DumpSubmissionRings(reason, detail);
+        ReportFrameWaits(reason);
     }
     if (!StallPromptEnabled()) {
         finished = true;
