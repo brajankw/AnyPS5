@@ -488,6 +488,11 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
         for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
     }
+    if (QueueCensusEnabled()) {
+        noteCensusCommands(submission);
+        std::lock_guard lock(mutex);
+        workers.at(submission.queue).census = censusSegment(submission);
+    }
     clearResolvedAhead();
     return true;
 }
@@ -895,6 +900,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (APS5_ENABLE_TIMING_LOG) tail.copiedAt = std::chrono::steady_clock::now();
     validate(tail, stalled.rewindTail);
     readRegisterLists(tail);
+    noteCensusCommands(tail);
     const auto scan = ReferencedPrograms(tail.commands, tail.registerLists);
     std::shared_ptr<const ShaderRegistry> registry;
     {
@@ -918,6 +924,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
         tail.shaders = shaders;
         tail.serial = stalled.serial;
         tail.received = ++eventSerial;
+        if (QueueCensusEnabled()) workers.at(tail.queue).census = censusSegment(tail);
         const auto& waiting = workers[tail.queue].pending;
         retiredTakes = waiting.empty() ? tail.received : std::min(tail.received, waiting.front().received);
         if (capture != nullptr) capture->Take(captured, tail.serial, captureTime(), tail.heldAtSubmit);
@@ -943,6 +950,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     require(queue == 0 || (queue >= 0x20 && queue < SubmissionQueueEnd), "unsupported compute queue");
     static const bool ring = ReadSubmissionRingSettings();
     if (ring) PrepareSubmissionRing(queue);
+    if (QueueCensusEnabled()) startQueueCensus();
     static const bool flipsInOrder = std::getenv("APS5_CPU_FLIP_IN_ORDER") != nullptr || std::getenv("APS5_SYNC_FLIP") != nullptr;
     const bool unorderedFlip = cpuFlip && !flipsInOrder && !APS5_ENABLE_TIMING_LOG && !submitsQueue0();
     if (queue == 0 && !cpuFlip) submitsQueue0() = true;
@@ -965,6 +973,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     if (APS5_ENABLE_TIMING_LOG) submission.copiedAt = std::chrono::steady_clock::now();
     validate(submission, descriptor.addr);
     readRegisterLists(submission);
+    noteCensusCommands(submission);
     if (APS5_ENABLE_TIMING_LOG) submission.validatedAt = std::chrono::steady_clock::now();
     call.Enter(SubmitStage::FlipRoom);
     waitForFlipRoom(submission);
