@@ -54,6 +54,8 @@
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
 #include "prx/libSceAgcDriver/BootFeatureSwitches.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
+#include "ShaderCacheSourceVersion.hpp"
+#include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
@@ -2920,8 +2922,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
             const auto& environment = bootFeatureCapture.environment;
             const auto& redactions = bootFeatureCapture.redactions;
 #endif
+            const bool cached = !ShaderRecompiler::ShaderCacheDirectory().empty();
             const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions,
-                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY});
+                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion,
+                     cached ? std::optional(ShaderRecompiler::ShaderDiskCache::SourceVersion()) : std::nullopt});
             if (std::fwrite(manifest.data(), 1, manifest.size(), stderr) != manifest.size() || std::fflush(stderr) != 0)
                 std::fputs("[features] manifest write failed\n", stderr);
         } catch (...) {

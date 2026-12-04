@@ -93,6 +93,8 @@ std::string FormatHostReport(const HostFacts& facts);
 struct BootFeatureBuild {
     std::string revision;
     int dirty = -1;
+    std::uint64_t buildSourceVersion = 0;
+    std::optional<std::uint64_t> sourceVersion;
 };
 
 struct BootFeatureSwitch {

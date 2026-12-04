@@ -576,7 +576,9 @@ std::string FormatBootFeatureManifest(const std::vector<std::string>& environmen
         " known_hash=" + hexDigits((knownHash ^ (knownHash >> 32u)) & 0xffffffffu, 8) + " revision=";
     if (build.revision.empty()) report += "unknown";
     else appendEscaped(report, build.revision);
-    report += std::string(" dirty=") + (build.dirty < 0 ? "unknown" : build.dirty == 0 ? "0" : "1") + "\n";
+    report += std::string(" dirty=") + (build.dirty < 0 ? "unknown" : build.dirty == 0 ? "0" : "1") +
+        " shader_cache_build_source_version=" + hexDigits(build.buildSourceVersion, 16) +
+        " shader_cache_source_version=" + (build.sourceVersion ? hexDigits(*build.sourceVersion, 16) : std::string("none")) + "\n";
     return report;
 }
 
