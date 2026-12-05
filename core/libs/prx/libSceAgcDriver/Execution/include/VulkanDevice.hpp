@@ -26,6 +26,7 @@ namespace AgcDriver {
 
 namespace Graphics {
 class StorageTexture;
+class TextureService;
 struct HtileMaskClear;
 enum class ComputePipelineReplayStatus;
 }
@@ -119,6 +120,7 @@ public:
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
     Graphics::ComputePipelineReplayStatus ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
@@ -134,6 +136,12 @@ public:
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
     std::string DeviceName() const;
+    bool BindlessImagesEnabled() const;
+    const std::string& BindlessUnsupportedReason() const;
+    bool TextureServiceRunning() const;
+    const Graphics::TextureService* BindlessService() const;
+    void BindlessPresentWait();
+    void PrimeBindlessDraw(std::span<const std::shared_ptr<const ShaderRecompiler::RecompileResult>> programs) const;
     std::string DriverInfo() const;
     VkDriverId DriverId() const;
     bool SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const;
@@ -417,6 +425,7 @@ public:
     static void NoteRecipe(RecipeEvent event, RecipeKind kind);
     enum class DrawRecipePrecheck : std::size_t { NoRecipe, Device };
     static void NoteDrawRecipeMiss(DrawRecipePrecheck miss);
+    static std::uint64_t WindowSelectDispatches();
     using DrawTraceContext = Graphics::DrawTraceContext;
     static std::uint64_t DrawRecipeHits();
     // `recipe`, when given, receives the DrawRecipe a recorded, cacheable, reusable, direct draw
