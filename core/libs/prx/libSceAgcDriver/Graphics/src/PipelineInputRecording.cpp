@@ -11,9 +11,11 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -104,11 +106,37 @@ void reportFailure(const char* detail) {
     if (reports.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[pipeline-inputs] %s\n", detail);
 }
 
-void writeInputs(const PipelineInputRequest* request, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics) {
+std::uint64_t inputLimit() {
+    static const auto limit = std::max(PipelineSwitch("APS5_PIPELINE_INPUTS_PER_MODULE", 2u), std::uint64_t{1});
+    return limit;
+}
+
+std::size_t requestBytes(const PipelineInputRequest& request) {
+    auto bytes = sizeof(PipelineInputRequest) + request.request.size() + request.imageViews.size() * sizeof(PipelineInputImageView);
+    for (const auto& entry : request.switches) bytes += sizeof(entry) + entry.first.size() + entry.second.size();
+    for (const auto* fields : {&request.target, &request.context}) {
+        for (const auto& entry : *fields) bytes += sizeof(entry) + entry.first.size();
+    }
+    return bytes;
+}
+
+using InputRequest = std::shared_ptr<const PipelineInputRequest>;
+
+std::atomic<std::uint64_t> lostDraws{0};
+
+struct GraphicsWrite {
+    bool recorded = false;
+    ~GraphicsWrite() { if (!recorded) lostDraws.fetch_add(1, std::memory_order_relaxed); }
+};
+
+bool writeInputs(std::span<const InputRequest> requests, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics) {
     struct Index {
         std::set<PipelineInputId> requests;
         std::set<PipelineInputId> compute;
         std::set<PipelineInputId> graphics;
+        std::map<ShaderRecompiler::PipelineIdentity, std::uint64_t> requestsByModule;
+        std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> computePipelines;
+        std::map<PipelineInputId, std::uint64_t> graphicsByRecipe;
         std::optional<std::filesystem::file_time_type> stamp;
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
@@ -124,49 +152,89 @@ void writeInputs(const PipelineInputRequest* request, const PipelineInputCompute
         const auto previous = ReadPipelineInputs(path);
         if (previous.present && !previous.headerValid) throw std::runtime_error("incompatible pipeline input store");
         Index current;
-        for (const auto& entry : previous.requests) current.requests.insert(entry.id);
-        for (const auto& entry : previous.compute) current.compute.insert(entry.id);
-        for (const auto& entry : previous.graphics) current.graphics.insert(entry.id);
+        for (const auto& entry : previous.requests) {
+            current.requests.insert(entry.id);
+            ++current.requestsByModule[entry.output];
+        }
+        for (const auto& entry : previous.compute) {
+            current.compute.insert(entry.id);
+            current.computePipelines.emplace(entry.output, entry.pushConstants);
+        }
+        for (const auto& entry : previous.graphics) {
+            current.graphics.insert(entry.id);
+            ++current.graphicsByRecipe[PipelineInputRecipeId(entry.recipe)];
+        }
         current.size = size;
         current.validBytes = previous.validBytes;
         current.stamp = stamp;
         index = std::move(current);
     }
 
-    const bool addRequest = request && !index.requests.contains(request->id);
-    const bool addCompute = compute && !index.compute.contains(compute->id);
-    const bool addGraphics = graphics && !index.graphics.contains(graphics->id);
-    if (!addRequest && !addCompute && !addGraphics) return;
-    if (addGraphics && std::ranges::any_of(graphics->stages, [&](const PipelineInputStage& stage) {
-        return !stage.Generated() && !index.requests.contains(stage.request);
+    if (compute && index.compute.contains(compute->id)) return true;
+    if (graphics && index.graphics.contains(graphics->id)) return true;
+    const auto recipe = graphics ? PipelineInputRecipeId(graphics->recipe) : PipelineInputId{};
+    const auto graphicsCount = graphics ? index.graphicsByRecipe[recipe] : 0u;
+    if (graphics && graphicsCount >= inputLimit()) {
+        reportFailure("a draw's stage inputs exceeded the pipeline input limit");
+        return false;
+    }
+    const bool firstPipeline = (graphics && graphicsCount == 0) ||
+        (compute && !index.computePipelines.contains({compute->output, compute->pushConstants}));
+    std::vector<std::vector<std::byte>> records;
+    std::vector<const PipelineInputRequest*> additions;
+    bool firstModule = false;
+    for (const auto& request : requests) {
+        if (!request || index.requests.contains(request->id) || std::ranges::any_of(additions, [&](const auto* other) { return other->id == request->id; })) continue;
+        const auto count = index.requestsByModule[request->output] + std::ranges::count(additions, request->output, &PipelineInputRequest::output);
+        if (!firstPipeline && count >= inputLimit()) {
+            reportFailure("a translation request exceeded the module input limit");
+            return false;
+        }
+        firstModule = firstModule || count == 0;
+        additions.push_back(request.get());
+    }
+    if (graphics && std::ranges::any_of(graphics->stages, [&](const PipelineInputStage& stage) {
+        return !stage.Generated() && !index.requests.contains(stage.request) &&
+            std::ranges::find(additions, stage.request, &PipelineInputRequest::id) == additions.end();
     })) {
         reportFailure("a graphics recipe refers to a stage input the writer did not store");
-        return;
+        return false;
     }
-    const auto header = present ? std::vector<std::byte>{} : EncodePipelineInputsHeader();
-    const auto requestBytes = addRequest ? EncodePipelineInputRequest(*request) : std::vector<std::byte>{};
-    const auto computeBytes = addCompute ? EncodePipelineInputCompute(*compute) : std::vector<std::byte>{};
-    const auto graphicsBytes = addGraphics ? EncodePipelineInputGraphics(*graphics) : std::vector<std::byte>{};
-    const auto bytesToWrite = header.size() + requestBytes.size() + computeBytes.size() + graphicsBytes.size();
-    if (index.validBytes > maxBytes || bytesToWrite > maxBytes - index.validBytes) {
+    if (additions.empty() && !compute && !graphics) return true;
+    if (!present) records.push_back(EncodePipelineInputsHeader());
+    for (const auto* request : additions) records.push_back(EncodePipelineInputRequest(*request));
+    if (compute) records.push_back(EncodePipelineInputCompute(*compute));
+    if (graphics) records.push_back(EncodePipelineInputGraphics(*graphics));
+    std::uint64_t bytesToWrite = 0;
+    for (const auto& record : records) bytesToWrite += record.size();
+    const auto limit = firstModule ? maxBytes : firstPipeline ? maxBytes - maxBytes / 8u : maxBytes - maxBytes / 4u;
+    if (index.validBytes > limit || bytesToWrite > limit - index.validBytes) {
         reportFailure("the pipeline input store reached its size limit");
-        return;
+        return false;
     }
     if (size != index.validBytes) std::filesystem::resize_file(path, index.validBytes);
 
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the pipeline input store");
-    for (const auto* bytes : {&header, &requestBytes, &computeBytes, &graphicsBytes}) {
-        if (!bytes->empty()) out.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
-    }
+    for (const auto& record : records) out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
     out.close();
     if (!out) throw std::runtime_error("could not append to the pipeline input store");
     index.validBytes += bytesToWrite;
     index.size = index.validBytes;
     index.stamp = std::filesystem::last_write_time(path);
-    if (addRequest) index.requests.insert(request->id);
-    if (addCompute) index.compute.insert(compute->id);
-    if (addGraphics) index.graphics.insert(graphics->id);
+    for (const auto* request : additions) {
+        index.requests.insert(request->id);
+        ++index.requestsByModule[request->output];
+    }
+    if (compute) {
+        index.compute.insert(compute->id);
+        index.computePipelines.emplace(compute->output, compute->pushConstants);
+    }
+    if (graphics) {
+        index.graphics.insert(graphics->id);
+        ++index.graphicsByRecipe[recipe];
+    }
+    return true;
 }
 
 PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
@@ -224,12 +292,26 @@ std::vector<std::uint32_t> generatorParameters(const Context& context, const Sta
 struct RegisteredInput {
     std::weak_ptr<const ShaderRecompiler::RecompileResult> object;
     PipelineInputId request;
+    std::weak_ptr<const PipelineInputRequest> deferred;
 };
 
 struct StageInputs {
     std::mutex mutex;
     std::unordered_map<const ShaderRecompiler::RecompileResult*, RegisteredInput> entries;
     std::size_t pruneAt = 4096;
+    std::deque<std::pair<InputRequest, std::size_t>> deferred;
+    std::size_t heldBytes = 0;
+
+    void Keep(const InputRequest& request, std::size_t bytes) {
+        constexpr std::size_t budget = std::size_t{16} << 20u;
+        if (bytes > budget) return;
+        deferred.emplace_back(request, bytes);
+        heldBytes += bytes;
+        while (heldBytes > budget) {
+            heldBytes -= deferred.front().second;
+            deferred.pop_front();
+        }
+    }
 };
 
 StageInputs& registeredInputs() {
@@ -263,8 +345,9 @@ void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         auto input = materializedInput(translated, memory, identity, capture);
         const std::array<CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &result, 0}}};
         const PipelineInputCompute compute{ComputePipelineInputId(input.id), input.id, PushConstantStages(stages) != 0, identity};
-        const auto bytes = input.request.size() + input.imageViews.size() * sizeof(PipelineInputImageView) + sizeof(PipelineInputRequest);
-        if (!RunOnPipelineJournalWriter([input = std::move(input), compute] { writeInputs(&input, &compute, nullptr); }, bytes))
+        const auto bytes = requestBytes(input);
+        const std::array<InputRequest, 1> requests{std::make_shared<const PipelineInputRequest>(std::move(input))};
+        if (!RunOnPipelineJournalWriter([requests, compute] { writeInputs(requests, &compute, nullptr); }, bytes))
             reportFailure("the pipeline input writer was unavailable or its queue was full");
     } catch (const std::exception& error) {
         reportFailure(error.what());
@@ -283,19 +366,20 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
         std::lock_guard lock(registered.mutex);
         const auto found = registered.entries.find(result.get());
         const bool present = found != registered.entries.end() && !found->second.object.expired();
-        if (present && found->second.request == input.id) return result;
-        const auto recorded = present ? std::make_shared<const ShaderRecompiler::RecompileResult>(*result) : result;
+        const bool same = present && found->second.request == input.id;
+        if (same && !found->second.deferred.expired()) return result;
+        const auto recorded = present && !same ? std::make_shared<const ShaderRecompiler::RecompileResult>(*result) : result;
         const auto id = input.id;
-        const auto bytes = input.request.size() + input.imageViews.size() * sizeof(PipelineInputImageView) + sizeof(PipelineInputRequest);
-        if (!RunOnPipelineJournalWriter([input = std::move(input)] { writeInputs(&input, nullptr, nullptr); }, bytes)) {
+        const auto bytes = requestBytes(input);
+        const std::array<InputRequest, 1> requests{std::make_shared<const PipelineInputRequest>(std::move(input))};
+        if (!RunOnPipelineJournalWriter([requests] { writeInputs(requests, nullptr, nullptr); }, bytes))
             reportFailure("the pipeline input writer was unavailable or its queue was full");
-            return recorded;
-        }
+        registered.Keep(requests.front(), bytes);
         if (registered.entries.size() >= registered.pruneAt) {
             std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
             registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
         }
-        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, id});
+        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, id, requests.front()});
         return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
@@ -306,10 +390,14 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, std::span<const CompiledShader> shaders,
                                   const GraphicsPipelineRecipe& recipe) {
     if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
+    std::shared_ptr<GraphicsWrite> write;
     try {
+        write = std::make_shared<GraphicsWrite>();
         PipelineInputGraphics input;
         input.recipeFormat = PipelineInputsRecipeVersion;
         input.stages.reserve(shaders.size());
+        std::vector<InputRequest> requests;
+        requests.reserve(shaders.size());
         {
             auto& registered = registeredInputs();
             std::lock_guard lock(registered.mutex);
@@ -323,8 +411,10 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, st
                 stage.pushConstantOffset = shader.pushConstantOffset;
                 if (GeneratedPipelineStage(state, shader.stage) || !present) stage.generator = generatorOf(state, shaders, shader, present);
                 if (stage.Generated()) stage.parameters = generatorParameters(context, state);
-                else if (present) stage.request = found->second.request;
-                else return;
+                else if (present) {
+                    stage.request = found->second.request;
+                    if (auto request = found->second.deferred.lock()) requests.push_back(std::move(request));
+                } else return;
                 for (const auto& constant : shader.program->specialization) stage.specialization.emplace_back(constant.id, constant.value);
                 input.stages.push_back(std::move(stage));
             }
@@ -333,12 +423,19 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, st
         for (auto& stage : canonical.stages) stage.identity = {};
         input.id = GraphicsPipelineInputId(input.stages, EncodeGraphicsPipelineRecipe(canonical));
         input.recipe = EncodeGraphicsPipelineRecipe(recipe);
-        const auto bytes = input.recipe.size() + input.stages.size() * sizeof(PipelineInputStage) + sizeof(PipelineInputGraphics);
-        if (!RunOnPipelineJournalWriter([input = std::move(input)] { writeInputs(nullptr, nullptr, &input); }, bytes))
+        auto bytes = input.recipe.size() + input.stages.size() * sizeof(PipelineInputStage) + sizeof(PipelineInputGraphics);
+        for (const auto& request : requests) bytes += requestBytes(*request);
+        for (const auto& stage : input.stages) bytes += stage.parameters.size() * sizeof(std::uint32_t) + stage.specialization.size() * sizeof(PipelineInputSpecialization::value_type);
+        if (!RunOnPipelineJournalWriter([input = std::move(input), requests = std::move(requests), write] { write->recorded = writeInputs(requests, nullptr, &input); }, bytes))
             reportFailure("the pipeline input writer was unavailable or its queue was full");
     } catch (const std::exception& error) {
+        if (!write) lostDraws.fetch_add(1, std::memory_order_relaxed);
         reportFailure(error.what());
     }
+}
+
+std::uint64_t PipelineInputLostDraws() {
+    return lostDraws.load(std::memory_order_relaxed);
 }
 
 void FlushPipelineInputs() {
