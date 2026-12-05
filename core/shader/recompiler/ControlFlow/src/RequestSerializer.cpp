@@ -937,7 +937,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     const bool selectors = request.graphics.has_value() && request.graphics->specializedImageSelectors;
     const bool graphicsVersion = graphicsFields != RuntimeGraphicsFieldsOff || selectors;
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(graphicsVersion ? GraphicsFieldsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : 64u);
+    writer.WriteU32(graphicsVersion ? GraphicsFieldsRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : 65u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -992,6 +992,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.fixedPushSlots);
     writer.WriteBool(request.target.spannedAnySubgroup);
     writer.WriteU32Span(request.context.splitState);
+    writer.WriteBool(request.target.windowSelects);
     if (graphicsVersion) writer.WriteBool(request.target.descriptorLimits.has_value());
     if (descriptorLimits || (graphicsVersion && request.target.descriptorLimits.has_value())) {
         auto limits = *request.target.descriptorLimits;
@@ -1101,6 +1102,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.splitState = reader.ReadU32Vector();
         result.request.context.splitState = result.splitState;
     }
+    if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
     if (version == DescriptorLimitsRequestVersion || (version >= GraphicsFieldsRequestVersion && reader.ReadBool())) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
