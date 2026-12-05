@@ -3201,6 +3201,30 @@ bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders)
     return std::any_of(shaders.begin(), shaders.end(), fragmentSet) || (context.graphicsPipelineLibrary && std::any_of(shaders.begin(), shaders.end(), fragmentStage));
 }
 
+bool DrawDescriptorsFit(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments) {
+    using Role = ShaderRecompiler::DescriptorRole;
+    const auto& indexed = context.descriptorIndexingLimits;
+    std::uint64_t storageBuffers = 0;
+    for (const auto& shader : shaders) {
+        if (shader.program == nullptr) continue;
+        std::uint64_t stageStorageBuffers = 0;
+        std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u;
+        for (const auto& binding : shader.program->bindings) {
+            if (binding.role == Role::ImageTable || binding.role == Role::ImageStorageTable || binding.role == Role::SamplerTable) continue;
+            if (binding.role == Role::GuestImages || binding.role == Role::GuestSamplers) {
+                if (binding.kind == ShaderRecompiler::DescriptorKind::SampledImage || binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) stageResources += binding.count;
+                continue;
+            }
+            stageStorageBuffers += binding.count;
+            stageResources += binding.count;
+        }
+        storageBuffers += stageStorageBuffers;
+        const bool direct = stageStorageBuffers <= context.limits.maxPerStageDescriptorStorageBuffers && stageResources <= context.limits.maxPerStageResources;
+        if (!direct && (stageStorageBuffers > indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers || stageResources > indexed.maxPerStageUpdateAfterBindResources)) return false;
+    }
+    return storageBuffers <= context.limits.maxDescriptorSetStorageBuffers || (context.storageBufferUpdateAfterBind && storageBuffers <= indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+}
+
 DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders) {
     Require(context.descriptorCache != nullptr, "described set layouts need the descriptor cache");
     DescribedSetLayouts result;
@@ -6628,12 +6652,12 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             const auto minLod = context.shaderImageMinLod && resource.minLod > resource.baseLevel * 256u && resource.lastLevel > resource.baseLevel ? std::min(resource.minLod - resource.baseLevel * 256u, (resource.lastLevel - resource.baseLevel) * 256u) : 0u;
             if (minLod != 0u && !shaderSamplers.empty()) {
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
-                for (std::uint32_t sampler = 0; sampler < shaderSamplers.size() && sampler < 32u; ++sampler) {
+                ForEachPairedSampler(binding.imageSamplers[element], shaderSamplers.size(), [&](std::uint32_t sampler) {
                     auto& source = samplerSources.at(firstSampler + sampler);
-                    if (((binding.imageSamplers[element] >> sampler) & 1u) == 0 || !HoldsLodAtZero(source.words)) continue;
+                    if (!HoldsLodAtZero(source.words)) return;
                     Require(!source.pinnedLod.has_value() || *source.pinnedLod == minLod, "an S# that holds the LOD at 0 is paired with images of different minimum LODs");
                     source.pinnedLod = minLod;
-                }
+                });
             }
             const bool forcedSrgb = ForcesDegammaOn(resource.format, binding.imageSamplers[element], shaderSamplers);
             RequireNonSeamlessCube(resource.dimension == TextureDimension::kCube, binding.imageSamplers[element], shaderSamplers);
@@ -6678,13 +6702,11 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                 const bool singleLevel = DescriptorSingleLevel(words);
                 const OpaqueBlackPairing pairing{{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}};
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
-                for (auto mask = binding.imageSamplers[element]; mask != 0u; mask &= mask - 1u) {
-                    const auto sampler = static_cast<std::uint32_t>(std::countr_zero(mask));
-                    if (sampler >= shaderSamplers.size()) break;
+                ForEachPairedSampler(binding.imageSamplers[element], shaderSamplers.size(), [&](std::uint32_t sampler) {
                     auto& source = samplerSources.at(firstSampler + sampler);
                     (singleLevel ? source.singleLevelImage : source.mipmappedImage) = true;
                     if (!context.borderColorSwizzleFromImage && shaderSamplers[sampler]->ReadsOpaqueBlackBorder()) source.opaqueBlackPairings.push_back(pairing);
-                }
+                });
             }
             if (words.size() == 8) {
                 std::copy(words.begin(), words.end(), previousSampled.words.begin());

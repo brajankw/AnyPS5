@@ -229,16 +229,18 @@ int Run(const Options& options) {
         return Failed;
     }
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
+    const auto journalName = ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+    auto inputName = std::filesystem::path(journalName).replace_extension(".inputs");
     std::filesystem::path sourcePath;
     if (options.inputs) {
         sourcePath = std::filesystem::absolute(*options.inputs);
     } else if (options.retranslateFrom) {
         if (*options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
         sourcePath = std::filesystem::absolute(options.cacheRoot / Hex(*options.retranslateFrom) /
-                                                "pipelines.inputs");
+                                                inputName);
     }
     std::error_code error;
-    const auto sourceFile = sourcePath.empty() ? directory / "pipelines.journal" : sourcePath;
+    const auto sourceFile = sourcePath.empty() ? directory / journalName : sourcePath;
     if (!std::filesystem::is_regular_file(sourceFile, error)) {
         if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
         else std::fprintf(stderr, "pipeline warm: %s has no pipeline input store; nothing to warm\n", sourcePath.string().c_str());

@@ -945,8 +945,9 @@ private:
             use = PipelineJournalUse::TryAcquire(directory, PipelineJournalUse::Mode::Shared);
             if (use == nullptr) std::fprintf(stderr, "[pipeline-journal] could not claim shared use of %s; the journal uses its file lock\n", directory.string().c_str());
         }
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        const auto name = ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+        path = directory / name;
+        lockPath = directory / (name + ".lock");
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
