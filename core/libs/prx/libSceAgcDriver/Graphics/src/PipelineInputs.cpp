@@ -803,7 +803,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t, ShaderRecompiler::PipelineIdentity>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
-    std::set<std::pair<PipelineInputId, std::vector<std::byte>>> seenGraphics;
+    std::set<std::pair<PipelineInputId, PipelineInputId>> seenGraphics;
     std::set<PipelineInputId> seenGaps;
     std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
@@ -881,8 +881,8 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 for (auto& stage : decoded.stages) stage.identity = {};
                 if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
                     return badRecord("unreadable: graphics input id mismatch");
+                if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
-                if (!seenGraphics.emplace(id, graphics.recipe).second) return skipped("duplicate: record held twice");
                 contents.graphics.push_back(std::move(graphics));
             } else if (kind == PipelineInputKind::Gap) {
                 PipelineInputGap gap;
