@@ -1312,13 +1312,13 @@ if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "SkippedDispatchPrebuild
     add_dependencies(agc_driver_skipped_dispatch_prebuild_tests agc_pipeline_warm)
 endif()
 add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
-    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp Graphics/src/PipelineInputs.cpp)
+    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp)
 target_include_directories(agc_pipeline_inputs_check PRIVATE
     ${LIBS_INCLUDE_DIR}
     $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
     ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
-target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc libzstd_static)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_inputs_check)
 if(MINGW)
