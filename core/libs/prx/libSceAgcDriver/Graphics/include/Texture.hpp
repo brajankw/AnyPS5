@@ -170,6 +170,7 @@ public:
     VkDeviceSize AllocationBytes() const { return allocationBytes; }
     const void* AllocationIdentity() const { return owned != nullptr ? static_cast<const void*>(owned.get()) : this; }
     std::optional<std::uint32_t> AllocationHeap() const { return owned ? owned->MemoryHeap() : std::nullopt; }
+    VkDeviceSize RetainedBytes() const { return allocationBytes != 0u || owned == nullptr ? allocationBytes : owned->memoryBytes; }
     VkFormat ViewFormat() const { return viewFormat; }
     const VkComponentMapping& ViewComponents() const { return viewComponents; }
     // Whether this texture is a view of a storage image (no snapshot of its own).
