@@ -483,10 +483,32 @@ public:
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
         return true;
     }
-    std::uint64_t Collect(std::uint64_t, std::size_t) override {
+    std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
+        if (delayedSurface != 0u && address <= delayedSurface && delayedSurface - address < bytes) {
+            if (bytes > TextureService::PageBytes) {
+                rejectedServedCollection = true;
+                return 0u;
+            }
+            stamps[delayedSurface / TextureService::PageBytes] = ++generation;
+            delayedSurface = 0u;
+        }
         return generation;
     }
+    std::uint64_t delayedSurface = 0u;
+    bool rejectedServedCollection = false;
+    bool CollectForPresent(std::uint64_t address, std::size_t bytes) override {
+        if (rejectedPresentSpan != 0u && bytes > rejectedPresentSpan) {
+            ++rejectedPresentCollections;
+            return false;
+        }
+        if (rejectedPresentSpan != 0u) ++retriedPresentCollections;
+        return Collect(address, bytes) != 0u;
+    }
+    std::size_t rejectedPresentSpan = 0u;
+    std::size_t rejectedPresentCollections = 0u;
+    std::size_t retriedPresentCollections = 0u;
+
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t since) override {
         std::lock_guard lock(mutex);
         if (since == 0) return false;
@@ -784,6 +806,11 @@ void serviceTests(const Device& device) {
     recorder.Submit();
     recorder.Sync();
     Require(fixture.Check("primed table", all) == 0u, "the primed table read wrong texels");
+    fixture.memory->rejectedPresentSpan = TextureService::PageBytes;
+    service.Revalidate(recorder);
+    Require(fixture.memory->rejectedPresentCollections != 0u && fixture.memory->retriedPresentCollections > 1u,
+            "a failed merged present collection did not retry its individual texture ranges");
+    fixture.memory->rejectedPresentSpan = 0u;
     Present(service, recorder);
     Require(service.PresentSerial(recorder) == 0u, "an idle present created another bindless miss ring");
     Require(service.Totals().misses == 0u, "a fully primed table missed");
@@ -1985,11 +2012,13 @@ void stateConsistencyTests(const Device& device) {
         fixture.records[0] = fixture.records[8];
         fixture.write(0u, true);
         const auto targetImage = fixture.records[8].image;
-        fixture.memory->Touch(fixture.resolver->Surface(targetImage), TextureService::PageBytes);
+        fixture.memory->delayedSurface = fixture.resolver->Surface(targetImage);
         fixture.resolver->reused.insert(targetImage);
         const auto before = service.Totals();
         service.Serve(first, recorder);
         const auto after = service.Totals();
+        Require(fixture.memory->rejectedServedCollection && fixture.memory->delayedSurface == 0u,
+                "Serve did not retry the sampled range after merged collection failed");
         Require(after.servedStale - before.servedStale == 1u, "rewriting a record to an already-resident key did not revalidate its surface on Serve");
         recorder.Sync();
         recorder.FlushDeferredReleases();
