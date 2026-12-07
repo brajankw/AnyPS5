@@ -468,11 +468,11 @@ void HoldForHostStall(std::uint64_t deadline, bool cancellable) {
 template <class TSleep>
 void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sleep) {
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) {
-        SleepGuestNanos(nanos, true, sleep);
+        SleepGuestNanos(nanos, cancelHostStall, sleep);
         return;
     }
     const auto deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
-    SleepGuestUntil(deadline, true, sleep);
+    SleepGuestUntil(deadline, cancelHostStall, sleep);
     const int savedErrno = errno;
     HoldForHostStall(deadline, cancelHostStall);
     errno = savedErrno;

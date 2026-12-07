@@ -143,18 +143,29 @@ static void ObserveSleep(bool woke) {
     sleepEntry.compare_exchange_strong(expected, GuestNanos());
 }
 
-static void* APS5_VABI CompleteSleepWorker(void*) {
+static void* APS5_VABI CancellableSleepWorker(void*) {
+    usleep_nid_postfix(20000);
+    return nullptr;
+}
+
+static void* APS5_VABI CompleteUsleepWorker(void*) {
     sceKernelUsleep_nid_postfix(20000);
     return nullptr;
 }
 
-static void CancelSleepBeforeClockResumes() {
+static void* APS5_VABI CompleteNanosleepWorker(void*) {
+    const KernelTimespec request{0, 20000000};
+    sceKernelNanosleep(&request, nullptr);
+    return nullptr;
+}
+
+static void CancelSleepDuringPause(PthreadEntry entry, bool cancelBeforeResume) {
     sleepEntry.store(NotSleeping);
     wokeAfterPause.store(false);
     Pthread worker = nullptr;
     KernelPauseGuestClock_nid_no_patch();
     KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
-    Require(pthread_create_nid_postfix(&worker, nullptr, CompleteSleepWorker, nullptr) == 0);
+    Require(pthread_create_nid_postfix(&worker, nullptr, entry, nullptr) == 0);
     const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
     while (!wokeAfterPause.load() && Clock::now() < observeDeadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -169,7 +180,16 @@ static void CancelSleepBeforeClockResumes() {
     KernelResumeGuestClock_nid_no_patch();
     KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
     if (joined != 0) Require(pthread_join_nid_postfix(worker, &result) == 0);
-    Require(waitingForResume && joined == 0 && result == reinterpret_cast<void*>(std::uintptr_t{1}));
+    Require(waitingForResume && (joined == 0) == cancelBeforeResume && result == reinterpret_cast<void*>(std::uintptr_t{1}));
+}
+
+static void CancelSleepBeforeClockResumes() {
+    CancelSleepDuringPause(CancellableSleepWorker, true);
+}
+
+static void CancelledKernelSleepsWaitForTheClockResume() {
+    CancelSleepDuringPause(CompleteUsleepWorker, false);
+    CancelSleepDuringPause(CompleteNanosleepWorker, false);
 }
 
 template <class TSleep>
@@ -433,6 +453,7 @@ int main(int argc, char** argv) {
     ClockStaysMonotonicWhileToggled();
     SleepWithoutPauseTakesRealTime();
     CancelSleepBeforeClockResumes();
+    CancelledKernelSleepsWaitForTheClockResume();
     SleepSpanningPauseWaitsOutThePause();
     SleepStartedInNestedPauseWaitsForTheOuterResume();
     NanosleepSpanningPauseWaitsOutThePause();
