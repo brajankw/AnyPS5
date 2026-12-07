@@ -888,9 +888,11 @@ private:
         bool address = false;
         FirstLaneOffset baseLane;
         bool laneBase = false;
+        std::vector<IrValue*> dwordWords(words, nullptr);
         for (std::uint32_t dword = 0; dword < words; dword++) {
             IrValue* word = handle.Argument(dword);
             if (sampler && dword == 3u) word = tableSamplerDword3(handle, word, plan.adjustedWords);
+            dwordWords[dword] = word;
             IrValue* read = ResolveInvariantPhi(m_program.Resources(), word);
             if (read == nullptr) return false;
             if (sampler && dword == 3u) read = tableSamplerDword3(handle, read, plan.adjustedWords);
@@ -937,7 +939,7 @@ private:
             }
             std::vector<IrValue*> leaves;
             std::vector<IrValue*> phis;
-            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            DwordLeaves(*word, leaves, phis);
             for (IrValue* leaf : leaves) {
                 std::uint32_t leafIndex = 0;
                 const MemoryInfo* leafMemory = ScalarReadMemory(*leaf, leafIndex);
@@ -967,7 +969,7 @@ private:
         }
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
-            if (carried ? !CongruentDword(*descriptor, *handle.Argument(dword), dword, pairs) : !ReadAtHandle(*handle.Argument(dword))) {
+            if (carried ? !CongruentDword(*descriptor, *dwordWords[dword], dword, pairs) : !ReadAtHandle(*dwordWords[dword])) {
                 return false;
             }
         }
