@@ -3278,6 +3278,11 @@ void VulkanDevice::SavePipelineCache() {
     if (state->pipelineCache) state->pipelineCache->SaveNow();
 }
 
+Graphics::PipelineCacheSaveOutcome VulkanDevice::PublishPipelineCache() {
+    if (state->pipelineCache) return state->pipelineCache->Publish();
+    return Graphics::PipelineCacheSaveOutcome::Failed;
+}
+
 bool VulkanDevice::ProbesPipelineCompiles() const {
     return state->probeCompiles;
 }
@@ -3458,7 +3463,6 @@ void VulkanDevice::FinishRetranslatedBuilds() {
         std::lock_guard lock(state->warmMutex);
         state->retranslatedPipelines.clear();
     }
-    SavePipelineCache();
 }
 
 std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
