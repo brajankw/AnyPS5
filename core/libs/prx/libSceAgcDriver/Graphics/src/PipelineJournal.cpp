@@ -1830,6 +1830,7 @@ namespace {
 
 struct JournalRecipeScan {
     std::uint64_t sourceVersion = 0;
+    std::uint64_t device = 0;
     bool complete = false;
     std::vector<JournalComputePipeline> pipelines;
     std::set<std::vector<std::byte>> graphics;
@@ -1890,7 +1891,7 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
-    JournalRecipeScan result{header.sourceVersion, validRecords && cursor == size, {}, std::move(graphics)};
+    JournalRecipeScan result{header.sourceVersion, header.device, validRecords && cursor == size, {}, std::move(graphics)};
     for (const auto& [identity, pushConstants] : finished) {
         const auto module = modules.find(identity);
         if (module == modules.end()) {
@@ -1922,7 +1923,7 @@ std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::file
 #endif
         auto scan = readJournalRecipes(native, false);
         if (!scan.complete) return std::nullopt;
-        JournalPipelineRecipes recipes{scan.sourceVersion, {}, std::move(scan.graphics)};
+        JournalPipelineRecipes recipes{scan.sourceVersion, scan.device, {}, std::move(scan.graphics)};
         recipes.keys.reserve(scan.pipelines.size());
         for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);
         return recipes;
