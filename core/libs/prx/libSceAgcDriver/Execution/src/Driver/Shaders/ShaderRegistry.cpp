@@ -2346,6 +2346,18 @@ public:
         task();
     }
 
+    bool Offer(std::function<void()>& task, bool budgeted) {
+        {
+            std::lock_guard lock(mutex);
+            if (threads == 0 || closed) return false;
+            const auto sequence = ++submitted;
+            tasks.push_back({std::move(task), nullptr, sequence, budgeted, 0});
+            unfinished.insert(sequence);
+        }
+        ready.notify_one();
+        return true;
+    }
+
     void SubmitBackground(std::function<void()> task) {
         {
             std::unique_lock lock(mutex);
@@ -2672,6 +2684,10 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
 
 void SubmitComputePrebuild(std::function<void()> task) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+}
+
+bool SubmitPipelinePrebuild(std::function<void()> task) {
+    return RegistrationPreparePool::Prebuild().Offer(task, true);
 }
 
 void AwaitLibraryPrebuilds() {
