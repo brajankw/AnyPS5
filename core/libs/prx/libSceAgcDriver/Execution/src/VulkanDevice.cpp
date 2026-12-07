@@ -1342,6 +1342,7 @@ struct VulkanDevice::State {
             Graphics::ClearCachedPipelines(device);
             descriptorCache.reset();
             atomicLockTable.reset();
+            context.bufferPool.reset();
             bufferPool.reset();
             pipelineCache.reset();
             reinterpret_cast<PFN_vkDestroyDevice>(deviceProc(device, "vkDestroyDevice"))(device, nullptr);
