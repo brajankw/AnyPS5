@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <functional>
 #include <map>
 #include <memory>
@@ -172,6 +173,7 @@ public:
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
     void StopWorker();
+    void StopAndJoinWorker();
     bool WorkerRunning() const;
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
@@ -264,6 +266,7 @@ private:
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
+    void commitMisses(Recorder& recorder, Lock& lock, bool background);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
@@ -284,7 +287,7 @@ private:
     std::map<BindlessTableRegistration, std::uint64_t> ids;
     std::deque<std::uint64_t> queue;
     std::vector<DeviceImageMiss> unpreparedMisses;
-    std::vector<BindlessPrepared> missPending;
+    std::list<std::vector<BindlessPrepared>> missBatches;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
