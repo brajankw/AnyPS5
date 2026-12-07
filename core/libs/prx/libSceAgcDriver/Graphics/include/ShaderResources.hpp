@@ -113,6 +113,7 @@ struct StorageImageKeys {
     std::uint64_t dccAddress = 0;
     bool dccAlphaOnMsb = false;
 };
+void UpdateStorageImageBudget(const StorageTexture& image);
 bool StorageImageServesKeys(const StorageTexture& image, StorageImageKeys keys);
 struct VariantKeySpan {
     std::uint64_t dccAddress = 0;
