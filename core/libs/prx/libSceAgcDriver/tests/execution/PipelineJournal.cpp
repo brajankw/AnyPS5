@@ -1074,6 +1074,100 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
+void AppendLargeSavedRequests(const std::filesystem::path& path, AgcDriver::Graphics::PipelineInputRequest large) {
+    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(large.request);
+    auto replay = decoded.request;
+    {
+        const std::vector<std::byte> bytes(std::size_t{40} << 20u);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
+        replay.context.memory = memory;
+        large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
+    }
+    large.id = AgcDriver::Graphics::PipelineRequestInputId(large);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
+    for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
+        ++large.sourceVersion;
+        const auto encoded = AgcDriver::Graphics::EncodePipelineInputRequest(large);
+        out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    }
+    out.close();
+    Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
+}
+
+void ComputeInputIdentityTests() {
+    using namespace NarrowConstantStoreFixture;
+    namespace Inputs = AgcDriver::Graphics;
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the journal recording device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    Block compute(BlockBytes);
+    const auto code = ComputeCode(0);
+    Inputs::PipelineInputRequest request;
+    const auto result = CompileCompute(*device, code, AddressWords(compute), 32, &request.request);
+    device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device->WaitIdle();
+    Inputs::FlushPipelineJournal();
+    const auto journalPath = Inputs::PipelineJournalPath();
+    const auto journal = Inputs::ReadJournalComputeRecipes(journalPath);
+    Require(journal && journal->keys.size() == 1, "the journal reader did not find the one recorded compute recipe");
+    const auto [identity, pushConstants] = journal->keys.front();
+    Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
+
+    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+    request.target = Inputs::PipelineInputTargetFields(decoded.request.target);
+    request.context = Inputs::PipelineInputContextFields(decoded.request.context);
+    request.sourceVersion = journal->sourceVersion;
+    request.output = identity;
+    request.id = Inputs::PipelineRequestInputId(request);
+    Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
+    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
+    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
+        const auto write = [&](const std::vector<std::byte>& bytes) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        write(Inputs::EncodePipelineInputsHeader());
+        if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
+        write(Inputs::EncodePipelineInputCompute(recipe));
+        if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
+        out.flush();
+        Require(static_cast<bool>(out), "the input store fixture could not be written");
+    };
+    const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputsPath, journalPath}); };
+    writeStore(true);
+    const auto matched = check();
+    Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
+    writeStore(true, true);
+    Require(check().matched == 1, "a repeated compute record hid its matching request");
+    recipe.pushConstants = !pushConstants;
+    writeStore(true);
+    Require(check().matched == 0, "an input with different push constants matched the journal");
+    recipe.pushConstants = pushConstants;
+    writeStore(false);
+    Require(check().matched == 0, "a compute input without its request matched the journal");
+    writeStore(true);
+    const auto journalSize = std::filesystem::file_size(journalPath);
+    {
+        std::ofstream torn(journalPath, std::ios::binary | std::ios::app);
+        torn.put('x');
+        torn.close();
+        Require(static_cast<bool>(torn), "the torn journal fixture could not be written");
+    }
+    Require(!check().readable, "a torn journal was accepted as complete");
+    std::filesystem::resize_file(journalPath, journalSize);
+    {
+        std::ofstream torn(inputsPath, std::ios::binary | std::ios::app);
+        torn.put('x');
+    }
+    Require(!check().readable, "a torn input store was accepted as complete");
+
+    writeStore(true);
+    AppendLargeSavedRequests(inputsPath, request);
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
+}
+
 std::string ReadFileBytes(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     Require(input.is_open(), "could not open " + path.string());
@@ -1178,6 +1272,20 @@ void CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
     }
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
+    std::promise<void> releaseInput;
+    const auto release = releaseInput.get_future().share();
+    std::promise<void> inputEntered;
+    const auto entered = inputEntered.get_future();
+    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release] {
+        inputEntered.set_value();
+        release.wait();
+    }, 1), "the journal rejected a test input");
+    const bool running = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool refusedWhileWriting = Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr;
+    releaseInput.set_value();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(running && refusedWhileWriting, "an exclusive cache claim overlapped an accepted input write");
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "an idle input writer retained the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
@@ -1219,99 +1327,6 @@ void CompileOnlyReplayTests() {
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "probe changed the journal");
     Require(PipelineBlobs(directory) == blobs, "probe changed the pipeline cache");
-}
-
-void ComputeInputIdentityTests() {
-    using namespace NarrowConstantStoreFixture;
-    namespace Inputs = AgcDriver::Graphics;
-    const auto device = OpenVulkanTestDevice();
-    Require(device != nullptr, "the journal recording device could not be opened");
-    device->WaitForPipelineJournalReplay();
-    Block compute(BlockBytes);
-    const auto code = ComputeCode(0);
-    Inputs::PipelineInputRequest request;
-    const auto result = CompileCompute(*device, code, AddressWords(compute), 32, &request.request);
-    device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device->WaitIdle();
-    Inputs::FlushPipelineJournal();
-    const auto journalPath = Inputs::PipelineJournalPath();
-    const auto journal = Inputs::ReadJournalComputeRecipes(journalPath);
-    Require(journal && journal->keys.size() == 1, "the journal reader did not find the one recorded compute recipe");
-    const auto [identity, pushConstants] = journal->keys.front();
-    Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
-
-    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-    request.target = Inputs::PipelineInputTargetFields(decoded.request.target);
-    request.context = Inputs::PipelineInputContextFields(decoded.request.context);
-    request.sourceVersion = journal->sourceVersion;
-    request.output = identity;
-    request.id = Inputs::PipelineRequestInputId(request);
-    Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
-    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
-    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
-        std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
-        const auto write = [&](const std::vector<std::byte>& bytes) {
-            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        };
-        write(Inputs::EncodePipelineInputsHeader());
-        if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
-        write(Inputs::EncodePipelineInputCompute(recipe));
-        if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
-        out.flush();
-        Require(static_cast<bool>(out), "the input store fixture could not be written");
-    };
-    const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputsPath, journalPath}); };
-    writeStore(true);
-    const auto matched = check();
-    Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
-    writeStore(true, true);
-    Require(check().matched == 1, "a repeated compute record hid its matching request");
-    recipe.pushConstants = !pushConstants;
-    writeStore(true);
-    Require(check().matched == 0, "an input with different push constants matched the journal");
-    recipe.pushConstants = pushConstants;
-    writeStore(false);
-    Require(check().matched == 0, "a compute input without its request matched the journal");
-    writeStore(true);
-    const auto journalSize = std::filesystem::file_size(journalPath);
-    {
-        std::ofstream torn(journalPath, std::ios::binary | std::ios::app);
-        torn.put('x');
-        torn.close();
-        Require(static_cast<bool>(torn), "the torn journal fixture could not be written");
-    }
-    Require(!check().readable, "a torn journal was accepted as complete");
-    std::filesystem::resize_file(journalPath, journalSize);
-    {
-        std::ofstream torn(inputsPath, std::ios::binary | std::ios::app);
-        torn.put('x');
-    }
-    Require(!check().readable, "a torn input store was accepted as complete");
-
-    writeStore(true);
-    {
-        const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-        auto replay = decoded.request;
-        auto large = request;
-        {
-            const std::vector<std::byte> bytes(std::size_t{40} << 20u);
-            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
-            replay.context.memory = memory;
-            large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
-        }
-        large.id = Inputs::PipelineRequestInputId(large);
-        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
-        constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
-        for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
-            ++large.sourceVersion;
-            const auto encoded = Inputs::EncodePipelineInputRequest(large);
-            out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
-        }
-        out.close();
-        Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
-    }
-    const auto streamed = check();
-    Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1485,7 +1500,12 @@ int main(int argc, char** argv) {
             ExpectConstantStore(output, "pipeline clock test");
             return 0;
         }
-        const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
+        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
+        const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
+        const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
+        const bool externalDirectory = (computeInput && argc == 3) || verifyRetranslation;
+        const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
+            std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", directory.string());
@@ -1493,8 +1513,6 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
-        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
-        const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
         const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
         const bool graphicsInput = stageRetry || (argc == 2 && std::string_view(argv[1]) == "--graphics-input");
         const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
@@ -1507,9 +1525,9 @@ int main(int argc, char** argv) {
             std::filesystem::path directory;
             ~Cleanup() {
                 std::error_code error;
-                std::filesystem::remove_all(directory, error);
+                if (!directory.empty()) std::filesystem::remove_all(directory, error);
             }
-        } cleanup{directory};
+        } cleanup{externalDirectory ? std::filesystem::path{} : directory};
         KeepVulkanDriversLoaded();
         if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
             {
@@ -1651,6 +1669,45 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                if (externalDirectory) {
+                    device->WaitForPipelineJournalReplay();
+                    device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                    device->WaitIdle();
+                    FlushPipelineJournal();
+                    auto older = input;
+                    --older.sourceVersion;
+                    older.output.low ^= 1u;
+                    std::ofstream source(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
+                                              EncodePipelineInputRequest(input), EncodePipelineInputCompute(contents.compute.front())}) {
+                        source.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
+                    }
+                    source.close();
+                    Require(source.good(), "could not write multiple recorded outputs for the same compute request");
+                    AppendLargeSavedRequests(path, input);
+                }
+                return 0;
+            }
+            if (verifyRetranslation) {
+                using namespace AgcDriver::Graphics;
+                device->WaitForPipelineJournalReplay();
+                const auto journal = PipelineJournalTotals();
+                Require(journal.loadedRecipes == 1 && journal.replayedCompute + journal.replayPresent == 1 &&
+                        journal.replayFailed == 0 && journal.replayRejected == 0,
+                        "the boot device did not replay the retranslated compute pipeline");
+                const auto checked = AgcDriver::Tools::CheckPipelineInputs({PipelineInputsPath(), PipelineJournalPath()});
+                Require(checked.readable && checked.compute == 1 && checked.matched == 1,
+                        "the rebuilt pipeline's input store does not match the target journal");
+                Block block(BlockBytes);
+                std::memset(block.data, NarrowConstantStoreFixture::Fill, block.bytes);
+                const auto code = ComputeCode(0);
+                const auto shader = CompileCompute(*device, code, AddressWords(block), 32);
+                const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == before.created,
+                        "the first dispatch compiled a new pipeline after retranslation");
+                ExpectConstantStore(block, "the replayed compute pipeline");
                 return 0;
             }
         }
@@ -1664,12 +1721,12 @@ int main(int argc, char** argv) {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
             return 0;
         }
-        if (argc >= 2 && std::string(argv[1]) == "--compile-only") {
-            CompileOnlyReplayTests();
-            return 0;
-        }
         if (argc >= 2 && std::string(argv[1]) == "--verify-compute-inputs") {
             ComputeInputIdentityTests();
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--compile-only") {
+            CompileOnlyReplayTests();
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {

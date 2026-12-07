@@ -52,7 +52,9 @@ constexpr std::array<std::string_view, 19> NeutralSwitches{
     "APS5_TRACE_SPECIALIZATION_VARIANTS",
 };
 
-const PipelineInputSwitches& translationSwitches() {
+}
+
+const PipelineInputSwitches& PipelineInputCurrentSwitches() {
     static const auto switches = [] {
         PipelineInputSwitches found;
         const auto add = [&](std::string_view name) {
@@ -75,6 +77,8 @@ const PipelineInputSwitches& translationSwitches() {
     }();
     return switches;
 }
+
+namespace {
 
 void reportFailure(const char* detail) {
     static std::atomic<unsigned> reports{0};
@@ -315,7 +319,7 @@ PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest&
     request.context.memory = memory;
     PipelineInputRequest input;
     input.stage = request.shader.stage;
-    input.switches = translationSwitches();
+    input.switches = PipelineInputCurrentSwitches();
     input.target = PipelineInputTargetFields(request.target);
     input.context = PipelineInputContextFields(request.context);
     if (capture) {
