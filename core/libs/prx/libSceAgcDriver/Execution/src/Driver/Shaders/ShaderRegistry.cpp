@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/LogMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -217,6 +218,7 @@ void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std:
     if (prepared.pending && GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     if (prepared.pending) GuestMemory::NoteWaitPoint();
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
+    const HostStall::Scope stall(prepared.pending);
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -1683,7 +1685,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     std::vector<std::exception_ptr> failures(memories.size());
     std::vector<char> sampled(memories.size(), 0);
     const bool pipelined = DrawPipeline::Active();
-    RunParallel(memories.size(), [&](std::size_t part) {
+    const auto compile = [&](std::size_t part) {
         DrawPipeline::Active() = pipelined;
         try {
             invocations[part] = SplitTableCallPartInvocation(parts, which[part], request);
@@ -1707,7 +1709,11 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         } catch (...) {
             failures[part] = std::current_exception();
         }
-    });
+    };
+    {
+        const HostStall::Scope stall(memories.size() > 1);
+        RunParallel(memories.size(), compile);
+    }
     for (std::size_t part = 0; part < memories.size(); ++part) {
         if (failures[part] != nullptr) std::rethrow_exception(failures[part]);
         if (retry[part] != 0 || sampled[part] != 0) compiled[part] = CompileSplitTableCallPart(*memories[part], parts, which[part], request);
@@ -2219,6 +2225,7 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
     GuestMemory::NoteWaitPoint();
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
+        const HostStall::Scope stall;
         prepared.settled.wait(lock, [&] { return !prepared.deferredPreparing; });
         return std::nullopt;
     }
@@ -2877,6 +2884,7 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
                 if (!prepared.pending) continue;
             }
             prepared.demanded.store(true);
+            const HostStall::Scope stall;
             if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared);
         }
     }
