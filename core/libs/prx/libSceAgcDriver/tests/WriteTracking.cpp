@@ -797,6 +797,151 @@ void CheckCoarseRuns() {
     Require(!UnchangedSince(base, bytes, stored), "a CPU store into the last block of the range is not seen");
 }
 
+std::vector<WrittenRun> PageRuns(std::initializer_list<std::uint64_t> pages) {
+    std::vector<WrittenRun> runs;
+    for (const auto page : pages) runs.push_back({page, page + 4096, false});
+    std::sort(runs.begin(), runs.end(), [](const WrittenRun& left, const WrittenRun& right) { return left.begin < right.begin; });
+    return runs;
+}
+
+bool SameRuns(const std::vector<WrittenRun>& left, const std::vector<WrittenRun>& right) {
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](const WrittenRun& a, const WrittenRun& b) { return a.begin == b.begin && a.end == b.end && a.coarse == b.coarse; });
+}
+
+void CheckCollectWrittenPagesAcrossRanges() {
+    void* first = AllocateWatched(4 * Block);
+    void* second = AllocateWatched(4 * Block);
+    const auto firstBase = reinterpret_cast<std::uint64_t>(first);
+    const auto secondBase = reinterpret_cast<std::uint64_t>(second);
+    std::memset(first, 0x11, 4 * Block);
+    std::memset(second, 0x11, 4 * Block);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> ranges{{{secondBase, secondBase + 4 * Block}, {firstBase, firstBase + 4 * Block}, {firstBase + Block, firstBase + 2 * Block}}};
+    std::vector<WrittenRun> written;
+    auto since = CollectWrittenPages(ranges, std::numeric_limits<std::uint64_t>::max(), written);
+    Require(since != 0 && written.empty(), "the ranges were not collected before the writes");
+    static_cast<volatile std::uint8_t*>(first)[Block + 0x1010] = 0x22;
+    static_cast<volatile std::uint8_t*>(second)[2 * Block + 0x3020] = 0x33;
+    auto next = CollectWrittenPages(ranges, since, written);
+    Require(next > since && SameRuns(written, PageRuns({firstBase + Block + 0x1000, secondBase + 2 * Block + 0x3000})), "writes in two ranges were not each reported exactly once");
+    since = next;
+    static_cast<volatile std::uint8_t*>(first)[3 * Block + 0x5000] = 0x44;
+    next = CollectWrittenPages(ranges, since, written);
+    Require(SameRuns(written, PageRuns({firstBase + 3 * Block + 0x5000})), "a write between two collects was lost or an earlier write was reported again");
+    since = next;
+    next = CollectWrittenPages(ranges, since, written);
+    Require(written.empty(), "a collect with no write since the last one reported a page");
+    since = next;
+    static_cast<volatile std::uint8_t*>(second)[0x10] = 0x55;
+    CollectWritesUncached(secondBase, Block);
+    CollectWrittenPages(ranges, since, written);
+    Require(SameRuns(written, PageRuns({secondBase})), "a write a per-range collect stamped first was not reported");
+}
+
+void CheckCollectWrittenPagesKeepsStamps() {
+    void* walked = AllocateWatched(4 * Block);
+    void* control = AllocateWatched(4 * Block);
+    const std::array<std::uint64_t, 2> bases{reinterpret_cast<std::uint64_t>(walked), reinterpret_cast<std::uint64_t>(control)};
+    std::memset(walked, 0x11, 4 * Block);
+    std::memset(control, 0x11, 4 * Block);
+    BumpCollectEpoch();
+    std::array<std::uint64_t, 2> before{};
+    for (std::size_t index = 0; index < bases.size(); ++index) before[index] = CollectWritesUncached(bases[index], 4 * Block);
+    Require(before[0] != 0 && before[1] != 0, "the stamp fixtures were not collected");
+    for (const auto base : bases) {
+        reinterpret_cast<volatile std::uint8_t*>(base)[Block + 0x2010] = 0x22;
+        reinterpret_cast<volatile std::uint8_t*>(base)[3 * Block + 0x10] = 0x33;
+    }
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{bases[0], bases[0] + 4 * Block}}};
+    std::vector<WrittenRun> written;
+    CollectWrittenPages(ranges, before[0], written);
+    Require(SameRuns(written, PageRuns({bases[0] + Block + 0x2000, bases[0] + 3 * Block})), "the stamp fixture writes were not reported");
+    BumpCollectEpoch();
+    std::array<std::string, 2> answers;
+    for (std::size_t index = 0; index < bases.size(); ++index) {
+        const auto base = bases[index];
+        const auto since = before[index];
+        auto& answer = answers[index];
+        const std::array<std::uint64_t, 4> generations{since, since, since, since};
+        std::array<std::uint8_t, 4> changed{};
+        std::array<std::uint8_t, 4> cpu{};
+        const auto collected = CollectWrites(base, 4 * Block);
+        answer += collected != 0 ? "W" : "w";
+        answer += UnchangedSince(base, 4 * Block, collected) ? "U" : "u";
+        answer += ChangedBlocks(base, 4 * Block, generations, changed, cpu) ? "C" : "c";
+        for (std::size_t block = 0; block < 4; ++block) answer += std::to_string(changed[block]) + std::to_string(cpu[block]);
+        for (std::size_t block = 0; block < 4; ++block) {
+            answer += UnchangedSince(base + block * Block, Block, since) ? "1" : "0";
+            answer += UnchangedSinceCollected(base + block * Block, Block, since) ? "1" : "0";
+            answer += WrittenSince(base + block * Block, Block, since) ? "1" : "0";
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks;
+        CollectWrittenBlocks(base, 4 * Block, since, blocks);
+        for (const auto& [begin, end] : blocks) answer += "[" + std::to_string(begin - base) + "," + std::to_string(end - base) + ")";
+    }
+    Require(answers[0] == answers[1], "per-range queries after CollectWrittenPages differ from the same history without it: " + answers[0] + " vs " + answers[1]);
+}
+
+void CheckCollectWrittenPagesUnwatched() {
+    void* memory = AllocateWatched(3 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, 3 * Block);
+    Unwatch(base + Block, Block);
+    std::vector<std::uint8_t> host(3 * Block + 0x1800, 0);
+    const auto hostBegin = reinterpret_cast<std::uint64_t>(host.data()) + 0x800;
+    const auto hostEnd = hostBegin + 2 * Block + 0x200;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> ranges{{{base, base + 3 * Block}, {hostBegin, hostEnd}}};
+    std::vector<WrittenRun> written;
+    const auto since = CollectWrittenPages(ranges, std::numeric_limits<std::uint64_t>::max(), written);
+    Require(since != 0, "a partly watched range was not collected");
+    std::vector<WrittenRun> expected{{base + Block, base + 2 * Block, true}, {hostBegin, hostEnd, true}};
+    std::sort(expected.begin(), expected.end(), [](const WrittenRun& left, const WrittenRun& right) { return left.begin < right.begin; });
+    Require(SameRuns(written, expected), "unwatched memory did not come back as coarse runs");
+    static_cast<volatile std::uint8_t*>(memory)[2 * Block + 0x4100] = 0x22;
+    CollectWrittenPages(ranges, since, written);
+    expected.push_back({base + 2 * Block + 0x4000, base + 2 * Block + 0x5000, false});
+    std::sort(expected.begin(), expected.end(), [](const WrittenRun& left, const WrittenRun& right) { return left.begin < right.begin; });
+    Require(SameRuns(written, expected), "a write beside unwatched memory was not reported as its page");
+    for (const auto& run : written) {
+        if (run.coarse) Require(run.begin == hostBegin || run.begin % Block == 0, "a coarse run inside a range does not start at a 64 KiB block");
+    }
+}
+
+#if defined(__linux__)
+void CheckCollectWrittenPagesOverAlias() {
+    const int file = memfd_create("aps5-collect-written-pages-alias", 0);
+    Require(file >= 0 && ftruncate(file, Block) == 0, "cannot create the aliased page backing");
+    void* raw = mmap(nullptr, 4 * Block, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(raw != MAP_FAILED, "cannot reserve the aliased pages");
+    const auto low = (reinterpret_cast<std::uintptr_t>(raw) + Block - 1) & ~static_cast<std::uintptr_t>(Block - 1);
+    const auto high = low + 2 * Block;
+    for (const auto view : {low, high}) {
+        Require(mmap(reinterpret_cast<void*>(view), Block, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) != MAP_FAILED, "cannot map an aliased page view");
+        std::memset(reinterpret_cast<void*>(view), 0, Block);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(reinterpret_cast<void*>(view), Block);
+    }
+    if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(reinterpret_cast<void*>(low), reinterpret_cast<void*>(high), Block)) {
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 2> both{{{low, low + Block}, {high, high + Block}}};
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> highOnly{{{high, high + Block}}};
+        std::vector<WrittenRun> written;
+        auto since = CollectWrittenPages(both, std::numeric_limits<std::uint64_t>::max(), written);
+        Require(since != 0 && written.empty(), "the aliased views were not collected before the write");
+        reinterpret_cast<volatile std::uint8_t*>(low)[0x2100] = 0x22;
+        auto next = CollectWrittenPages(both, since, written);
+        Require(SameRuns(written, PageRuns({low + 0x2000, high + 0x2000})), "a write through one view was not reported at both of its addresses");
+        since = next;
+        reinterpret_cast<volatile std::uint8_t*>(low)[0x7100] = 0x33;
+        CollectWrittenPages(highOnly, since, written);
+        Require(SameRuns(written, PageRuns({high + 0x7000})), "a write through the other view was not reported at the collected alias");
+    } else {
+        std::cout << "write watch aliases unavailable: collect written pages over an alias skipped\n";
+    }
+    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<void*>(low), Block);
+    GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<void*>(high), Block);
+    munmap(raw, 4 * Block);
+    close(file);
+}
+#endif
+
 #ifdef _WIN32
 void CheckDeferredSharedImports() {
     constexpr std::size_t bytes = 4 * Block;
@@ -3042,6 +3187,12 @@ int main(int argc, char** argv) {
         CheckWatchedMiddleStore();
 #endif
         CheckCoarseRuns();
+        CheckCollectWrittenPagesAcrossRanges();
+        CheckCollectWrittenPagesKeepsStamps();
+        CheckCollectWrittenPagesUnwatched();
+#if defined(__linux__)
+        CheckCollectWrittenPagesOverAlias();
+#endif
 #ifdef _WIN32
         CheckSparseLeafBoundaries();
         CheckDeferredSharedImports();

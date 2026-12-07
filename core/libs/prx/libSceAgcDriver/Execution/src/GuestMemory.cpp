@@ -2581,6 +2581,74 @@ std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64
     return tracker.generation.load(std::memory_order_relaxed);
 }
 
+namespace {
+
+template<typename Uncovered>
+bool walkCoveredParts(WriteTracker& tracker, std::uint64_t address, std::uint64_t end, const Uncovered& uncovered) {
+    const auto first = tracker.blockOf(address);
+    const auto last = tracker.blockOf(end - 1);
+    bool complete = true;
+    std::uint64_t spanBegin = 0;
+    std::uint64_t spanEnd = 0;
+    const auto walkSpan = [&] {
+        if (spanEnd > spanBegin && !walkWrites(tracker, spanBegin & ~std::uint64_t{WritePageBytes - 1}, (spanEnd + WritePageBytes - 1) & ~std::uint64_t{WritePageBytes - 1}, StampKind::Cpu)) complete = false;
+        spanBegin = spanEnd = 0;
+    };
+    const auto extend = [&](std::uint64_t begin, std::uint64_t stop) {
+        if (spanEnd != begin) {
+            walkSpan();
+            spanBegin = begin;
+        }
+        spanEnd = stop;
+    };
+    for (auto block = first; block <= last; ++block) {
+        const auto blockStart = tracker.blockBegin(block);
+        const auto begin = std::max(address, blockStart);
+        const auto stop = std::min<std::uint64_t>(end, blockStart + WriteBlockBytes);
+        if (tracker.covers(begin, stop - begin)) {
+            extend(begin, stop);
+            continue;
+        }
+        uncovered(block);
+        for (auto page = begin & ~std::uint64_t{WritePageBytes - 1}; page < stop; page += WritePageBytes) {
+            const auto from = std::max(begin, page);
+            const auto to = std::min<std::uint64_t>(stop, page + WritePageBytes);
+            if (tracker.covers(from, static_cast<std::size_t>(to - from))) extend(from, to);
+            else walkSpan();
+        }
+    }
+    walkSpan();
+    return complete;
+}
+
+template<typename Append>
+void listWrittenPages(const WriteTracker& tracker, std::uint64_t block, std::uint64_t begin, std::uint64_t stop, std::uint64_t since, bool skipRewatch, const Append& append) {
+    const bool cpu = tracker.cpuStampOf(block) > since;
+    if (!cpu && tracker.stampOf(block) <= since) return;
+    const auto blockStart = tracker.blockBegin(block);
+    const auto noted = tracker.cpuPages.find(block);
+    const auto window = tracker.windowPages.find(block);
+    const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
+    const bool rewatched = rewatch != tracker.rewatchPages.end();
+    std::array<bool, WritePagesPerBlock> listed{};
+    bool any = false;
+    for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
+        if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
+        const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
+        any = any || stored;
+        listed[page] = (stored && !(rewatched && noted->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
+    }
+    if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
+        append(begin, stop, true);
+        return;
+    }
+    for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
+        if (listed[page]) append(std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes), std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes), false);
+    }
+}
+
+}
+
 std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch) {
     written.clear();
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
@@ -2592,69 +2660,75 @@ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std
     if (address < tracker.base || bytes > tracker.size || address - tracker.base > tracker.size - bytes) return 0;
 #endif
     const auto end = address + bytes;
-    const auto first = tracker.blockOf(address);
-    const auto last = tracker.blockOf(end - 1);
-    const auto clip = [&](std::uint64_t block) {
-        const auto begin = tracker.blockBegin(block);
-        return std::pair{std::max(address, begin), std::min<std::uint64_t>(end, begin + WriteBlockBytes)};
-    };
-    std::uint64_t spanBegin = 0;
-    std::uint64_t spanEnd = 0;
-    const auto walkSpan = [&] {
-        if (spanEnd > spanBegin) walkWrites(tracker, spanBegin & ~std::uint64_t{WritePageBytes - 1}, (spanEnd + WritePageBytes - 1) & ~std::uint64_t{WritePageBytes - 1}, StampKind::Cpu);
-        spanBegin = spanEnd = 0;
-    };
-    const auto extend = [&](std::uint64_t begin, std::uint64_t stop) {
-        if (spanEnd != begin) {
-            walkSpan();
-            spanBegin = begin;
-        }
-        spanEnd = stop;
-    };
-    for (auto block = first; block <= last; ++block) {
-        const auto [begin, stop] = clip(block);
-        if (tracker.covers(begin, stop - begin)) {
-            extend(begin, stop);
-            continue;
-        }
-        for (auto page = begin & ~std::uint64_t{WritePageBytes - 1}; page < stop; page += WritePageBytes) {
-            const auto from = std::max(begin, page);
-            const auto to = std::min<std::uint64_t>(stop, page + WritePageBytes);
-            if (tracker.covers(from, static_cast<std::size_t>(to - from))) extend(from, to);
-            else walkSpan();
-        }
-    }
-    walkSpan();
-    const auto append = [&](std::uint64_t begin, std::uint64_t stop) {
+    walkCoveredParts(tracker, address, end, [](std::uint64_t) {});
+    const auto append = [&](std::uint64_t begin, std::uint64_t stop, bool) {
         if (!written.empty() && written.back().second == begin) written.back().second = stop;
         else written.emplace_back(begin, stop);
     };
-    for (auto block = first; block <= last; ++block) {
-        const bool cpu = tracker.cpuStampOf(block) > since;
-        if (!cpu && tracker.stampOf(block) <= since) continue;
-        const auto [begin, stop] = clip(block);
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1); ++block) {
         const auto blockStart = tracker.blockBegin(block);
-        const auto noted = tracker.cpuPages.find(block);
-        const auto window = tracker.windowPages.find(block);
-        const auto rewatch = skipRewatch ? tracker.rewatchPages.find(block) : tracker.rewatchPages.end();
-        const bool rewatched = rewatch != tracker.rewatchPages.end();
-        std::array<bool, WritePagesPerBlock> listed{};
-        bool any = false;
-        for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
-            if (std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes) >= std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes)) continue;
-            const bool stored = noted != tracker.cpuPages.end() && noted->second.pages[page] > since;
-            any = any || stored;
-            listed[page] = (stored && !(rewatched && noted->second.pages[page] == rewatch->second.pages[page])) || (window != tracker.windowPages.end() && window->second.pages[page] > since);
-        }
-        if (cpu && !any && !(rewatched && tracker.cpuStampOf(block) == std::ranges::max(rewatch->second.pages))) {
-            append(begin, stop);
-            continue;
-        }
-        for (std::size_t page = 0; page < WritePagesPerBlock; ++page) {
-            if (listed[page]) append(std::max<std::uint64_t>(begin, blockStart + page * WritePageBytes), std::min<std::uint64_t>(stop, blockStart + (page + 1) * WritePageBytes));
-        }
+        listWrittenPages(tracker, block, std::max(address, blockStart), std::min<std::uint64_t>(end, blockStart + WriteBlockBytes), since, skipRewatch, append);
     }
     return tracker.generation.load(std::memory_order_relaxed);
+}
+
+std::uint64_t CollectWrittenPages(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t since, std::vector<WrittenRun>& written) {
+    written.clear();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+    merged.reserve(ranges.size());
+    for (const auto& [begin, end] : ranges) {
+        if (end > begin) merged.emplace_back(begin, end);
+    }
+    std::sort(merged.begin(), merged.end());
+    std::size_t kept = 0;
+    for (const auto& range : merged) {
+        if (kept != 0 && range.first <= merged[kept - 1].second) merged[kept - 1].second = std::max(merged[kept - 1].second, range.second);
+        else merged[kept++] = range;
+    }
+    merged.resize(kept);
+    const auto append = [&](std::uint64_t begin, std::uint64_t stop, bool coarse) {
+        if (!written.empty() && written.back().end == begin && written.back().coarse == coarse) written.back().end = stop;
+        else written.push_back({begin, stop, coarse});
+    };
+    const auto appendBlocks = [&](std::uint64_t begin, std::uint64_t end) {
+        while (begin < end) {
+            const auto stop = std::min<std::uint64_t>(end, (begin & ~std::uint64_t{WriteBlockBytes - 1}) + WriteBlockBytes);
+            append(begin, stop, true);
+            begin = stop;
+        }
+    };
+    std::vector<std::uint64_t> uncovered;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+#ifdef _WIN32
+    const auto trackedBegin = static_cast<std::uint64_t>(tracker.base);
+    const auto trackedEnd = static_cast<std::uint64_t>(tracker.base + tracker.size);
+#else
+    const std::uint64_t trackedBegin = 0;
+    const auto trackedEnd = static_cast<std::uint64_t>(WriteTracker::LeafCount * WriteTracker::LeafBlocks * WriteBlockBytes);
+#endif
+    for (const auto& [address, end] : merged) {
+        const auto first = tracker.watched ? std::min(std::max(address, trackedBegin), end) : end;
+        const auto stop = tracker.watched ? std::max(std::min(end, trackedEnd), first) : end;
+        appendBlocks(address, first);
+        if (first < stop) {
+            uncovered.clear();
+            const bool complete = walkCoveredParts(tracker, first, stop, [&](std::uint64_t block) { uncovered.push_back(block); });
+            auto next = uncovered.begin();
+            for (auto block = tracker.blockOf(first); block <= tracker.blockOf(stop - 1); ++block) {
+                const auto blockStart = tracker.blockBegin(block);
+                const auto begin = std::max(first, blockStart);
+                const auto blockStop = std::min<std::uint64_t>(stop, blockStart + WriteBlockBytes);
+                const bool covered = next == uncovered.end() || *next != block;
+                if (!covered) ++next;
+                if (!complete || !covered) append(begin, blockStop, true);
+                else listWrittenPages(tracker, block, begin, blockStop, since, false, append);
+            }
+        }
+        appendBlocks(stop, end);
+    }
+    return tracker.watched ? tracker.generation.load(std::memory_order_relaxed) : 0;
 }
 
 std::uint64_t SteadyNanoseconds() {

@@ -127,6 +127,12 @@ std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, s
 std::uint64_t WriteGeneration();
 std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written, bool skipRewatch = false);
 std::uint64_t ChangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed);
+struct WrittenRun {
+    std::uint64_t begin;
+    std::uint64_t end;
+    bool coarse;
+};
+std::uint64_t CollectWrittenPages(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t since, std::vector<WrittenRun>& written);
 void SetChangedSinceWalkFailureForTest(bool fail);
 bool UnchangedCommittedSince(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t generation);
 // Returns the generation the blocks were stamped with (0 when the arena is not write-watched):
