@@ -1,3 +1,4 @@
+#include "AllocationCounter.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
@@ -594,6 +595,9 @@ public:
         resolution.generation = prepared.generation;
         resolution.dcc = dcc.contains(image);
         resolution.perUse = resolution.dcc;
+#ifdef APS5_AGC_ALLOCATION_COUNT
+        if (failAllocation >= 0) SetAllocationFailureCountdown_nid_no_patch(std::exchange(failAllocation, -1));
+#endif
         return resolution;
     }
     bool Current(const BindlessResolution&) override { return true; }
@@ -607,6 +611,9 @@ public:
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
     bool failCommit = false;
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    int failAllocation = -1;
+#endif
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -1026,6 +1033,155 @@ void fullTests(const Device& device) {
     Require(refused, "a table larger than the key table was not refused when every entry is in use");
     recorder.Sync();
     std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
+}
+
+void servingTests(const Device& device) {
+    Fixture fixture(device, 64u, 128u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> first{service.Register(fixture.Registration(0u, 60u))};
+    const std::array<std::uint64_t, 1> second{service.Register(fixture.Registration(100u, 30u))};
+    struct Pass {
+        std::shared_ptr<Buffer> results;
+        std::set<std::uint32_t> present;
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
+    };
+    std::vector<Pass> passes;
+    const auto serveAndDispatch = [&](std::span<const std::uint64_t> served, std::uint32_t begin, std::uint32_t end) {
+        service.Serve(served, recorder);
+        Pass pass{std::make_shared<Buffer>(fixture.context, static_cast<std::size_t>(Fixture::Records) * 4u, AddressUsage), {}, begin, end};
+        for (std::uint32_t record = 0; record < Fixture::Records; ++record) {
+            if (service.Find(fixture.Key(record)).has_value()) pass.present.insert(record);
+        }
+        for (auto record = begin; record < end; ++record) Require(pass.present.contains(record), "record " + std::to_string(record) + " of the table being served is missing from the key table");
+        fixture.results = pass.results;
+        fixture.Dispatch(recorder, 0xb00u + static_cast<std::uint32_t>(passes.size()));
+        passes.push_back(std::move(pass));
+    };
+    serveAndDispatch(first, 0u, 60u);
+    serveAndDispatch(second, 100u, 130u);
+    serveAndDispatch(first, 0u, 60u);
+    const auto totals = service.Totals();
+    Require(totals.servingEvictions != 0u && totals.evicted != 0u, "a key table filled within one batch did not evict entries the tables being served do not read");
+    recorder.Sync();
+    for (std::size_t index = 0; index < passes.size(); ++index) {
+        fixture.results = passes[index].results;
+        const auto& present = passes[index].present;
+        Require(fixture.Check("serving pass " + std::to_string(index), [&](std::uint32_t record) { return present.contains(record); }) == 0u, "dispatch " + std::to_string(index) + " of one batch did not read the key table as it was published for it");
+    }
+    std::cout << "key table full within one batch: " << totals.evicted << " entries of tables not being served evicted, each of 3 dispatches in the batch read its own tables\n";
+}
+
+void rewrittenServedTablesTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    std::uint32_t salt = 100000u;
+    const auto steer = [&](std::uint32_t record, std::uint32_t home) {
+        for (std::uint32_t attempt = 0; attempt < 65536u; ++attempt) {
+            fixture.records[record].salt = salt++;
+            if ((Table::Hash(fixture.Key(record)) & 63u) != home) continue;
+            fixture.write(record, true);
+            return;
+        }
+        Require(false, "the rewritten table fixture could not fill its probe window");
+    };
+    for (std::uint32_t record = 0; record <= Table::ProbeSteps; ++record) steer(record, Window);
+    constexpr auto Other = Table::ProbeSteps + 1u;
+    steer(Other, 40u);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto original = service.Register(fixture.Registration(0u, Table::ProbeSteps));
+    const auto late = service.Register(fixture.Registration(Table::ProbeSteps, 1u));
+    const std::array first{original};
+    service.Serve(first, recorder);
+    recorder.Sync();
+    for (std::uint32_t record = 0; record < Table::ProbeSteps; ++record) {
+        fixture.records[record] = fixture.records[Other];
+        fixture.write(record, true);
+    }
+    const std::array second{late, original};
+    service.Serve(second, recorder);
+    recorder.Sync();
+    Require(service.Find(fixture.Key(Table::ProbeSteps)).has_value() && service.Find(fixture.Key(Other)).has_value(),
+        "serving the two tables did not admit their current keys");
+}
+
+void pendingMissTests(const Device& device) {
+    Fixture fixture(device, 128u, 128u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr std::uint32_t Ready = 64u;
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Ready))};
+    service.Serve(served, recorder);
+    Require(service.Totals().entries == Ready, "the table was not full before the unrelated misses");
+    const auto before = service.Totals();
+    fixture.Dispatch(recorder, 0x810u);
+    recorder.Sync();
+    service.Serve(served, recorder);
+    const auto after = service.Totals();
+    Require(after.misses > before.misses, "the dispatch did not produce an unrelated miss");
+    Require(after.fullEvictions > before.fullEvictions, "the unrelated misses did not reach a full key table");
+    for (std::uint32_t record = 0u; record < Ready; ++record) {
+        Require(service.Find(fixture.Key(record)).has_value(), "a pending miss displaced a key used by the served table");
+    }
+    const auto alreadyPrepared = fixture.resolver->prepares.load();
+    fixture.table->ForgetReportedMisses();
+    service.Serve(served, recorder);
+    fixture.Dispatch(recorder, 0x811u);
+    recorder.Sync();
+    Require(fixture.Check("ready table with unrelated misses", [](std::uint32_t record) { return record < Ready; }) == 0u,
+            "a ready table failed to sample while an unrelated miss was deferred");
+    service.Serve(served, recorder);
+    Require(service.Totals().misses > after.misses, "the seen-table clear did not report pending misses again");
+    Require(fixture.resolver->prepares.load() == alreadyPrepared, "the service prepared a duplicate of a pending miss");
+    recorder.Sync();
+}
+
+void retryTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    std::uint32_t salt = 100000u;
+    const auto steer = [&](std::uint32_t record, const std::function<bool(std::uint32_t)>& wanted) {
+        do {
+            fixture.records[record].salt = salt++;
+        } while (!wanted(ShaderRecompiler::DeviceImageTableAbi::Hash(fixture.Key(record)) & 63u));
+        fixture.write(record, false);
+    };
+    for (std::uint32_t record = 0; record < 16u; ++record) steer(record, [](std::uint32_t home) { return home >= 40u && home < 48u; });
+    for (std::uint32_t record = 16u; record <= 32u; ++record) steer(record, [](std::uint32_t home) { return home == Window; });
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> outside{service.Register(fixture.Registration(0u, 16u))};
+    const std::array<std::uint64_t, 1> window{service.Register(fixture.Registration(16u, 16u))};
+    const std::array<std::uint64_t, 1> late{service.Register(fixture.Registration(32u, 1u))};
+    service.Serve(outside, recorder);
+    Advance(recorder);
+    service.Serve(window, recorder);
+    Advance(recorder);
+    const auto before = service.Totals();
+    service.Serve(late, recorder);
+    const auto evicted = service.Totals().evicted - before.evicted;
+    Require(service.Find(fixture.Key(32u)).has_value(), "a key whose probe window was still full after the first eviction pass was not inserted");
+    Require(evicted > 16u, "the window was opened without retiring one of its own keys: " + std::to_string(evicted) + " entries evicted");
+    recorder.Sync();
+    std::cout << "full key table retried: " << evicted << " idle entries retired over several passes until a key of the full window was retired\n";
 }
 
 void perUseTests(const Device& device) {
@@ -1612,6 +1768,42 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        fixture.records[32].image = 0u;
+        fixture.write(32u, true);
+        const std::array warm{service.Register(fixture.Registration(32u, 1u))};
+        service.Serve(warm, recorder);
+        recorder.Sync();
+        unsigned failed = 0u;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            const auto record = static_cast<std::uint32_t>(attempt);
+            fixture.records[record].image = 0u;
+            fixture.write(record, true);
+            const auto key = fixture.Key(record);
+            const std::array served{service.Register(fixture.Registration(record, 1u))};
+            fixture.resolver->failAllocation = attempt;
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::bad_alloc&) {
+                ++failed;
+            }
+            SetAllocationFailureCountdown_nid_no_patch(-1);
+            Require(service.Find(key) == fixture.table->Find(key), "a failed bindless placement split host and shader keys");
+            service.Serve(served, recorder);
+            Require(service.Find(key).has_value(), "a bindless entry could not retry failed placement");
+            recorder.Sync();
+        }
+        Require(failed != 0u, "the fixture did not inject a bindless placement failure");
+    }
+#endif
     {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
@@ -1881,6 +2073,10 @@ int main(int argc, char** argv) {
         lazyTests(*device);
         stormTests(*device);
         fullTests(*device);
+        servingTests(*device);
+        rewrittenServedTablesTests(*device);
+        pendingMissTests(*device);
+        retryTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);
