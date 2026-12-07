@@ -1487,7 +1487,10 @@ public:
         Wait();
     }
 
-    void Cancel() override { stop.request_stop(); }
+    void Cancel() override {
+        cancelled.store(true, std::memory_order_relaxed);
+        stop.request_stop();
+    }
 
     void Wait() override {
         for (auto& worker : workers) {
@@ -1677,6 +1680,7 @@ private:
     std::atomic<std::size_t> cursor{0};
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
+    std::atomic<bool> cancelled{false};
     std::stop_source stop;
     std::chrono::steady_clock::time_point started;
 };
