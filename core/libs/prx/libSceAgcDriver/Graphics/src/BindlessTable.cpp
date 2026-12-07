@@ -147,7 +147,7 @@ void BindlessTable::Publish(Recorder& recorder) {
     if (!assign && !rebuilt && changed.empty() && !clear) return;
     republish = true;
     try {
-        const auto commands = recorder.Commands();
+        const auto commands = recorder.Commands(PassBreak::Upload);
         if (discardBatch != batch) {
             batchClearedSeen = false;
             recorder.OnDiscard([this] {
