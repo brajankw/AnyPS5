@@ -49,6 +49,7 @@ struct BindlessPrepared {
     std::optional<DeviceImageValue> settled;
     std::string refusal;
     bool permanent = false;
+    std::uint64_t mappingSerial = 0;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
@@ -193,6 +194,7 @@ private:
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
         TableState state = TableState::Queued;
+        std::uint64_t readTicket = 0u;
         std::vector<std::uint32_t> words;
         std::vector<std::uint64_t> pageGenerations;
         std::uint64_t oldest = 0;
@@ -200,6 +202,7 @@ private:
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
         std::uint64_t lastUsed = 0;
+        std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
         std::vector<DeviceImageKeys::Key> surfaceKeys;
@@ -209,6 +212,13 @@ private:
         bool unmapped = false;
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
+    };
+    struct TableReadJob {
+        std::uint64_t id;
+        std::uint64_t ticket;
+        std::uint64_t span;
+        std::uint64_t firstPage;
+        BindlessTableRegistration registration;
     };
     struct Entry {
         DeviceImageValue value;
@@ -229,7 +239,9 @@ private:
     using Lock = std::unique_lock<std::mutex>;
 
     void workerLoop();
-    void readTable(Tracked& table);
+    TableReadJob beginRead(Tracked& tracked);
+    bool readTable(TableReadJob& job);
+    void failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
@@ -241,8 +253,8 @@ private:
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
-    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout);
-    std::uint32_t acquireSampler(VkSampler sampler);
+    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
+    std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
@@ -253,8 +265,10 @@ private:
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
+    void checkRefusalMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
@@ -269,6 +283,7 @@ private:
     std::size_t preparedTables = 0;
     std::map<BindlessTableRegistration, std::uint64_t> ids;
     std::deque<std::uint64_t> queue;
+    std::vector<DeviceImageMiss> unpreparedMisses;
     std::vector<BindlessPrepared> missPending;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::map<VkImageView, SlotRef> imageSlots;
@@ -285,6 +300,7 @@ private:
     std::uint64_t evictionEpoch = 0;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
+    std::uint64_t refusalMappingSerial = 0;
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;
