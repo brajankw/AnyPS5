@@ -1,22 +1,35 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include <algorithm>
 #include <sstream>
+#include <thread>
 #ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
-#elif defined(__linux__)
+#else
+#include <unistd.h>
+#endif
+#if defined(__linux__)
 #include <fstream>
 #endif
 
 namespace AgcDriver {
+
+CompileBudget& BackgroundCompileBudget() {
+    static CompileBudget budget(BackgroundCompileLimitFor(std::getenv("APS5_BACKGROUND_COMPILE_KIB")), BackgroundCompileBuildsFor(std::getenv("APS5_BACKGROUND_COMPILE_BUILDS"), std::thread::hardware_concurrency()));
+    return budget;
+}
 
 namespace {
 
 #if defined(__linux__)
 std::optional<std::uint64_t> readNumber(const std::string& path) {
     std::ifstream file(path);
+    std::string text;
+    if (!(file >> text)) return std::nullopt;
     std::uint64_t value = 0;
-    if (!(file >> value)) return std::nullopt;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
     return value;
 }
 
@@ -83,11 +96,13 @@ std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string
     for (;;) {
         while (!leaf.empty() && leaf.back() == '/') leaf.pop_back();
         const auto directory = root + leaf;
-        const auto limit = readNumber(directory + "/memory.max");
-        const auto used = readNumber(directory + "/memory.current");
-        if (limit && used) {
-            const auto room = *limit > *used ? *limit - *used : 0;
-            lowest = lowest ? std::min(*lowest, room) : room;
+        if (const auto used = readNumber(directory + "/memory.current")) {
+            for (const char* file : {"/memory.max", "/memory.high"}) {
+                if (const auto limit = readNumber(directory + file)) {
+                    const auto room = *limit - std::min(*limit, *used);
+                    lowest = lowest ? std::min(*lowest, room) : room;
+                }
+            }
         }
         if (leaf.empty()) return lowest;
         leaf.resize(leaf.rfind('/'));
@@ -119,6 +134,18 @@ std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const s
     return headroom;
 }
 
+std::uint64_t InstalledHostMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return ::GlobalMemoryStatusEx(&status) != 0 ? static_cast<std::uint64_t>(status.ullTotalPhys) : 0u;
+#else
+    const auto pages = ::sysconf(_SC_PHYS_PAGES);
+    const auto pageSize = ::sysconf(_SC_PAGESIZE);
+    return pages > 0 && pageSize > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize) : 0u;
+#endif
+}
+
 std::optional<std::uint64_t> HostCompileHeadroom() {
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
@@ -140,15 +167,17 @@ std::optional<std::uint64_t> HostCompileHeadroom() {
         }
         meminfo.ignore(64, '\n');
     }
-    if (const auto group = cgroupHeadroom()) headroom = headroom ? std::min(*headroom, *group) : *group;
+    if (!headroom) return std::nullopt;
+    if (const auto group = cgroupHeadroom()) return std::min(*headroom, *group);
     return headroom;
 #else
     return std::nullopt;
 #endif
 }
 
-CompileMemory& PipelineCompileMemory() {
-    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(std::getenv("APS5_COMPILE_RESERVE_MB")), jobCompileHeadroom);
+CompileMemory& PipelineCompileMemory(CompileMemory* override) {
+    if (override != nullptr) return *override;
+    static CompileMemory memory(HostCompileHeadroom, std::chrono::milliseconds(500), CompileReserveFor(InstalledHostMemory(), std::getenv("APS5_COMPILE_RESERVE_MB")), jobCompileHeadroom);
     return memory;
 }
 
