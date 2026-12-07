@@ -2578,6 +2578,18 @@ public:
         return true;
     }
 
+    bool Offer(std::function<void()>& task, bool budgeted) {
+        {
+            std::lock_guard lock(mutex);
+            if (threads == 0 || closed) return false;
+            const auto sequence = ++submitted;
+            tasks.push_back({std::move(task), nullptr, sequence, budgeted, 0});
+            unfinished.insert(sequence);
+        }
+        ready.notify_one();
+        return true;
+    }
+
     void SubmitBackground(std::function<void()> task) {
         {
             std::unique_lock lock(mutex);
@@ -2952,6 +2964,10 @@ void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset
     };
     if (!pool->TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
+}
+
+bool SubmitPipelinePrebuild(std::function<void()> task) {
+    return RegistrationPreparePool::Prebuild().Offer(task, true);
 }
 
 void AwaitLibraryPrebuilds() {

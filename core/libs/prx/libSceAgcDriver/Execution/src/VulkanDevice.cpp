@@ -5986,6 +5986,16 @@ std::shared_ptr<Graphics::Pipeline> VulkanDevice::PrebuildDrawPipeline(const Gra
     return Graphics::PrebuildDrawPipeline(graphicsContext(), graphics, shaders);
 }
 
+bool VulkanDevice::RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
+    static const bool disabled = std::getenv("APS5_NO_HANDOVER_PIPELINES") != nullptr;
+    if (disabled) return false;
+    if (!state->contextReady) {
+        Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Unready);
+        return false;
+    }
+    return Graphics::RequestDrawPipeline(graphicsContext(), graphics, shaders, &DriverDetail::SubmitPipelinePrebuild);
+}
+
 Graphics::PreparedDrawPtr VulkanDevice::PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const {
     if (!state->contextReady) return nullptr;
     return Graphics::PrepareDraw(state->context, graphics, draw, shaders, plan);
