@@ -264,6 +264,7 @@ struct Sampled {
 
 Sampled SampleTexture(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::uint32_t minLodLevel, const std::string& surface) {
     FillInput();
+    device.WaitIdle();
     const auto before = AgcDriver::Graphics::SampledTextureMemory();
     Dispatch(device, texels, minLodLevel);
     const auto after = AgcDriver::Graphics::SampledTextureMemory();
@@ -271,7 +272,9 @@ Sampled SampleTexture(AgcDriver::VulkanDevice& device, const std::uint8_t* texel
     return {after - before, Buffer};
 }
 
-std::uint64_t ClearedTextureBytes(const AgcDriver::Graphics::Context& context, const std::uint8_t* texels, std::uint32_t minLodLevel) {
+std::uint64_t ClearedTextureBytes(AgcDriver::VulkanDevice& device, const std::uint8_t* texels, std::uint32_t minLodLevel) {
+    device.WaitIdle();
+    const auto context = device.graphicsContext();
     const auto words = TextureDescriptor(texels, minLodLevel, Format8888Unorm);
     const auto resource = AgcDriver::Graphics::DecodeTextureResource(words);
     const VkClearColorValue clear{{0.25f, 0.5f, 0.75f, 1.0f}};
@@ -381,8 +384,8 @@ int main() {
         }
         ReportDeviceRequirements(context);
         GuestBlock cleared(ClearedMips(), ResidentBytes(ClearedMips()));
-        const auto clearedAboveMinLod = ClearedTextureBytes(context, cleared.Texels(), MinLodLevel);
-        const auto clearedWhole = ClearedTextureBytes(context, cleared.Texels(), 0u);
+        const auto clearedAboveMinLod = ClearedTextureBytes(*device, cleared.Texels(), MinLodLevel);
+        const auto clearedWhole = ClearedTextureBytes(*device, cleared.Texels(), 0u);
         Require(clearedAboveMinLod != 0 && clearedAboveMinLod == clearedWhole, "sparse texture levels: a cleared texture with levels 0 and 1 unmapped holds " + std::to_string(clearedAboveMinLod) + " bytes at MIN_LOD 2 and " + std::to_string(clearedWhole) + " at MIN_LOD 0; the clear covers every level, so it must be made whole");
         const auto first = SampleTexture(*device, streamed.Texels(), MinLodLevel, "levels above the minimum LOD unmapped");
         const auto full = SampleTexture(*device, whole.Texels(), MinLodLevel, "every level mapped");
