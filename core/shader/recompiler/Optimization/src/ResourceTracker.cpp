@@ -288,6 +288,7 @@ private:
         std::vector<IrValue*> heapPlanned;
         std::vector<IrValue*> heap;
         bool dynamic = false;
+        std::vector<const IrValue*> adjustedWords;
     };
 
     struct DescriptorGuard {
@@ -321,7 +322,7 @@ private:
         }
     }
 
-    IrValue* canonicalizeSampleAdjustDword3(IrValue* value) {
+    IrValue* canonicalizeSampleAdjustDword3(IrValue* value, std::vector<const IrValue*>* stripped = nullptr) {
         for (;;) {
             value = value->Resolve();
             if ((possibleU32Bits(value) & ~samplerDword3ReservedMask) == 0u) {
@@ -334,14 +335,24 @@ private:
             IrValue* right = value->Argument(1)->Resolve();
             const bool leftReserved = (possibleU32Bits(left) & ~samplerDword3ReservedMask) == 0u;
             const bool rightReserved = (possibleU32Bits(right) & ~samplerDword3ReservedMask) == 0u;
-            if (leftReserved) {
-                value = right;
-            } else if (rightReserved) {
-                value = left;
-            } else {
+            if (!leftReserved && !rightReserved) {
                 return value;
             }
+            if (stripped != nullptr) {
+                stripped->push_back(value);
+            }
+            value = leftReserved ? right : left;
         }
+    }
+
+    IrValue* tableSamplerDword3(IrValue& handle, IrValue* word, std::vector<const IrValue*>& stripped) {
+        if (word->Resolve()->Opcode() != IrOpcode::BitwiseOr32) return word;
+        const auto onlyAdjusted = std::ranges::all_of(handle.Uses(), [&](const IrValue* use) {
+            if (!ImageOpcodeInfoOf(use->Opcode()).needsSampler || use->ArgumentCount() < 2u || use->Argument(1)->Resolve() != &handle) return false;
+            const auto index = use->Flags<MemoryFlags>().index;
+            return index < m_program.Resources().memoryInfo.size() && (m_program.Resources().memoryInfo[index].imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u;
+        });
+        return onlyAdjusted ? canonicalizeSampleAdjustDword3(word, &stripped) : word;
     }
 
     bool ValidateSource(const DescriptorSource& descriptor, std::uint32_t& badDword) const {
@@ -878,8 +889,11 @@ private:
         FirstLaneOffset baseLane;
         bool laneBase = false;
         for (std::uint32_t dword = 0; dword < words; dword++) {
-            IrValue* read = ResolveInvariantPhi(m_program.Resources(), handle.Argument(dword));
+            IrValue* word = handle.Argument(dword);
+            if (sampler && dword == 3u) word = tableSamplerDword3(handle, word, plan.adjustedWords);
+            IrValue* read = ResolveInvariantPhi(m_program.Resources(), word);
             if (read == nullptr) return false;
+            if (sampler && dword == 3u) read = tableSamplerDword3(handle, read, plan.adjustedWords);
             std::uint32_t memoryIndex = 0;
             const MemoryInfo* memory = ScalarReadMemory(*read, memoryIndex);
             const bool addressRead = memory == nullptr && (memory = ScalarAddressMemory(*read, memoryIndex)) != nullptr;
@@ -1008,7 +1022,7 @@ private:
                 }
                 return true;
             };
-            if (!std::ranges::all_of(plan.reads, [&](const IrValue* read) { return std::ranges::all_of(read->Uses(), sameHandle); })) return runtimeAddress();
+            if (!std::ranges::all_of(plan.reads, [&](const IrValue* read) { return followsTableUses(plan, *read, sameHandle); })) return runtimeAddress();
             TableColumnPlan parent;
             if (!TryMakeTableColumn(*heapHandle, false, false, false, parent, true)) return runtimeAddress();
             if (parent.parentPointer == nullptr) return runtimeAddress();
@@ -2618,7 +2632,14 @@ private:
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
                 std::vector<const IrValue*> visited;
-                if (FeedsOnlyTables(*read, visited) && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
+                const bool planned = followsTableUses(plan, *read, [&](const IrValue* user) {
+                    if (FindTableColumn(*user) != nullptr) return true;
+                    if (!user->IsPhi()) return false;
+                    if (std::ranges::find(visited, user) != visited.end()) return true;
+                    visited.push_back(user);
+                    return FeedsOnlyTables(*user, visited);
+                });
+                if (planned && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
                     m_tablePlanningReads.push_back(read);
                     m_tablePlanningMemory.push_back(plan.memory[index]);
                 }
@@ -2688,6 +2709,13 @@ private:
             if (after == instructions.end()) value->Parent()->AppendInstruction(&reference);
             else value->Parent()->InsertInstructionBefore(*after, &reference);
         }
+    }
+
+    template<typename TAccept>
+    static bool followsTableUses(const TableColumnPlan& plan, const IrValue& value, const TAccept& accept) {
+        return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
+            return accept(user) || (std::ranges::find(plan.adjustedWords, user) != plan.adjustedWords.end() && followsTableUses(plan, *user, accept));
+        });
     }
 
     bool DirectSampler(const IrValue& handle) {
