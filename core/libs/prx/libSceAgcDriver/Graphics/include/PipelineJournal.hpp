@@ -49,6 +49,7 @@ struct GraphicsPipelineRecipe {
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
 
 struct PipelineJournalCounters {
+    bool loadedHeaderValid = false;
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
@@ -101,6 +102,23 @@ struct PipelineJournalHooks {
     std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
     bool computeOnly = false;
 };
+
+class PipelineJournalUse {
+public:
+    enum class Mode { Shared, Exclusive };
+    enum class Failure { Io, Contended };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure = nullptr);
+    ~PipelineJournalUse();
+    PipelineJournalUse(const PipelineJournalUse&) = delete;
+    PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
+
+private:
+    struct Lock;
+    explicit PipelineJournalUse(std::unique_ptr<Lock> lock);
+    std::unique_ptr<Lock> lock;
+};
+
+[[nodiscard]] std::filesystem::path PipelineJournalDirectory();
 
 // The journal belongs to the device that wrote it, named by the same properties as the driver's
 // pipeline cache file; a replay for another device starts the file over.
