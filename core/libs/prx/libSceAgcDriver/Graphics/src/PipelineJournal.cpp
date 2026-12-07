@@ -1514,7 +1514,12 @@ private:
             case ComputePipelineReplayStatus::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::MemoryRefused: counters.memoryRefused.fetch_add(1, std::memory_order_relaxed); break;
+            case ComputePipelineReplayStatus::Skipped: counters.skipped.fetch_add(1, std::memory_order_relaxed); break;
             }
+            return;
+        }
+        if (hooks.computeOnly) {
+            counters.skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         std::vector<const std::pair<const ShaderRecompiler::PipelineIdentity, LoadedModule>*> modules;

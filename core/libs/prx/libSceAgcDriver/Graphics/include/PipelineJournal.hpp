@@ -95,10 +95,11 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
-enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled };
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Cancelled, Skipped };
 
 struct PipelineJournalHooks {
     std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop)> compute;
+    bool computeOnly = false;
 };
 
 // The journal belongs to the device that wrote it, named by the same properties as the driver's

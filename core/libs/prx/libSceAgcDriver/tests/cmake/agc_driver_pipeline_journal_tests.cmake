@@ -3,6 +3,7 @@ target_link_libraries(agc_driver_pipeline_journal_tests PRIVATE ${CMAKE_DL_LIBS}
 if(BUILD_TESTING)
     set_tests_properties(agc_driver_pipeline_journal PROPERTIES TIMEOUT 240)
     add_test(NAME agc_driver_pipeline_journal_undecodable_module COMMAND agc_driver_pipeline_journal_tests --undecodable-module)
+    add_test(NAME agc_driver_pipeline_journal_compile_only COMMAND agc_driver_pipeline_journal_tests --compile-only)
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_driver_compute_pipeline_host_reserve COMMAND agc_driver_pipeline_journal_tests --compile-reserve)
         set_tests_properties(agc_driver_compute_pipeline_host_reserve PROPERTIES
@@ -17,8 +18,9 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pipeline_guest_clock COMMAND agc_driver_pipeline_journal_tests --pipeline-clock)
     set_tests_properties(agc_driver_pipeline_guest_clock PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_PAUSE_CLOCK_FOR_PIPELINES=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_pipeline_journal_undecodable_module PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_pipeline_journal_compile_only PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_pipeline_journal_undecodable_module agc_driver_compute_pipeline_background_fallback agc_driver_pipeline_guest_clock PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_driver_pipeline_journal_undecodable_module agc_driver_compute_pipeline_background_fallback agc_driver_pipeline_guest_clock agc_driver_pipeline_journal_compile_only PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_driver_pipeline_journal_bindless_switch COMMAND agc_driver_pipeline_journal_tests --bindless-switch)
     set_tests_properties(agc_driver_pipeline_journal_bindless_switch PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
