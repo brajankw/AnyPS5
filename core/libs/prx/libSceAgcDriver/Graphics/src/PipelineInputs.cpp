@@ -23,6 +23,33 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
+struct TargetFlag {
+    const char* name;
+    bool ShaderRecompiler::SpirvTarget::*member;
+};
+
+constexpr std::array<TargetFlag, 13> targetFlags{{
+    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
+    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
+    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
+    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
+    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
+    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
+    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
+    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
+    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
+    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
+    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
+    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
+}};
+
+constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
+constexpr const char* BindlessImagesName = "bindlessImages";
+constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
+constexpr const char* ConvertedSamplesName = "convertedSamples";
+constexpr const char* LayerRowSamplesName = "layerRowSamples";
+
 constexpr const char* ShutdownIncomplete = "incomplete: the input store's writer did not finish its work";
 
 std::filesystem::path incompletePath(const std::filesystem::path& store) {
@@ -94,33 +121,6 @@ std::string markReason(const IncompleteMark& mark) {
     const auto unresolved = mark.unknownGeneration ? ", unresolved store generation" : "";
     return std::string(ShutdownIncomplete) + " (" + mark.detail + unresolved + ")";
 }
-
-struct TargetFlag {
-    const char* name;
-    bool ShaderRecompiler::SpirvTarget::*member;
-};
-
-constexpr std::array<TargetFlag, 13> targetFlags{{
-    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
-    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
-    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
-    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
-    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
-    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
-    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
-    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
-    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
-    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
-    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
-    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
-    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
-}};
-
-constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
-constexpr const char* BindlessImagesName = "bindlessImages";
-constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
-constexpr const char* ConvertedSamplesName = "convertedSamples";
-constexpr const char* LayerRowSamplesName = "layerRowSamples";
 
 struct FileHeader {
     std::uint32_t magic;
@@ -381,10 +381,12 @@ std::span<const PipelineInputField> fieldsOf(PipelineInputKind kind) {
     static constexpr std::array request{Id, Stage, Switches, Target, Context, ImageViews, Request, Output, Build};
     static constexpr std::array compute{Id, RequestId, PushConstants, Output};
     static constexpr std::array graphics{Id, Stages, RecipeFormat, Recipe};
+    static constexpr std::array gap{Id, Subject, Output, Reason};
     switch (kind) {
         case PipelineInputKind::Request: return request;
         case PipelineInputKind::Compute: return compute;
         case PipelineInputKind::Graphics: return graphics;
+        case PipelineInputKind::Gap: return gap;
     }
     return {};
 }
@@ -414,7 +416,7 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
 }
 
 std::string recordProblem(const RecordHeader& record) {
-    if (record.kind < static_cast<std::uint32_t>(PipelineInputKind::Request) || record.kind > static_cast<std::uint32_t>(PipelineInputKind::Graphics)) return "incompatible: unknown record kind " + std::to_string(record.kind);
+    if (fieldsOf(static_cast<PipelineInputKind>(record.kind)).empty()) return "incompatible: unknown record kind " + std::to_string(record.kind);
     if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
     if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
     return {};
@@ -680,6 +682,20 @@ PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
     return hashId(bytes.out, 0x5049435000000002ull);
 }
 
+PipelineInputId PipelineInputGapId(PipelineInputGapSubject subject, const ShaderRecompiler::PipelineIdentity& output, std::string_view reason) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(subject)).Identity(output).Text(reason);
+    return hashId(bytes.out, 0x5049474100000001ull);
+}
+
+ShaderRecompiler::PipelineIdentity PipelineInputRecipeSubject(std::span<const std::byte> journalRecipe) {
+    const auto id = hashId(journalRecipe, 0x5049475300000001ull);
+    ShaderRecompiler::PipelineIdentity identity;
+    identity.low = id[0];
+    identity.high = id[1];
+    return identity;
+}
+
 std::vector<std::byte> EncodePipelineInputsHeader(std::uint64_t generation) {
     Bytes bytes;
     bytes.Raw(FileHeader{PipelineInputsMagic, PipelineInputsFormat, generation});
@@ -768,6 +784,19 @@ std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& 
     return EncodePipelineInputRecord(PipelineInputKind::Graphics, PipelineInputsRecordVersion, fields);
 }
 
+std::vector<std::byte> EncodePipelineInputGap(const PipelineInputGap& gap) {
+    using enum PipelineInputField;
+    Bytes reason;
+    reason.Text(gap.reason);
+    const std::array<std::pair<std::uint32_t, std::vector<std::byte>>, 4> fields{{
+        {static_cast<std::uint32_t>(Id), idBytes(gap.id)},
+        {static_cast<std::uint32_t>(Subject), rawBytes(static_cast<std::uint32_t>(gap.subject))},
+        {static_cast<std::uint32_t>(Output), identityBytes(gap.output)},
+        {static_cast<std::uint32_t>(Reason), std::move(reason.out)},
+    }};
+    return EncodePipelineInputRecord(PipelineInputKind::Gap, PipelineInputsRecordVersion, fields);
+}
+
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest, PipelineInputReadMode mode) {
     const auto mark = readIncompleteMark(path);
@@ -775,6 +804,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t, ShaderRecompiler::PipelineIdentity>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
     std::set<std::pair<PipelineInputId, PipelineInputId>> seenGraphics;
+    std::set<PipelineInputId> seenGaps;
     std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
     const auto badRecord = [&](const std::string& reason) {
@@ -854,6 +884,24 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (!seenGraphics.emplace(id, PipelineInputRecipeId(recipe)).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 contents.graphics.push_back(std::move(graphics));
+            } else if (kind == PipelineInputKind::Gap) {
+                PipelineInputGap gap;
+                gap.id = id;
+                std::uint32_t subject = 0;
+                if (!readRaw(at(fields, PipelineInputField::Subject), subject) ||
+                    subject < static_cast<std::uint32_t>(PipelineInputGapSubject::Module) ||
+                    subject > static_cast<std::uint32_t>(PipelineInputGapSubject::Store)) return skipped("unreadable: malformed loss subject");
+                gap.subject = static_cast<PipelineInputGapSubject>(subject);
+                if (!readIdentity(at(fields, PipelineInputField::Output), gap.output)) return skipped("unreadable: malformed loss output");
+                const auto reasonBytes = at(fields, PipelineInputField::Reason);
+                if (reasonBytes.size() > 4096u) return skipped("unreadable: loss reason exceeds the limit");
+                Cursor reason(reasonBytes);
+                gap.reason = reason.Text();
+                if (!reason.Done() || gap.reason.empty() || PipelineInputGapId(gap.subject, gap.output, gap.reason) != id) {
+                    return skipped("unreadable: malformed loss reason");
+                }
+                if (!seenGaps.insert(id).second) return skipped("duplicate: record held twice");
+                contents.gaps.push_back(std::move(gap));
             }
         });
     } catch (const std::exception& error) {

@@ -1240,6 +1240,7 @@ void ComputeInputIdentityTests() {
     AppendLargeSavedRequests(inputsPath, request);
     const auto streamed = check();
     Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
+
     recipe.pushConstants = pushConstants;
     writeStore(true);
     Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {

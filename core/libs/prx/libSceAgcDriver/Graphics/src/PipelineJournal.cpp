@@ -427,11 +427,12 @@ class FileLock {
 public:
     explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false, const std::atomic<bool>* cancelled = nullptr) {
         const auto active = [&] { return cancelled == nullptr || !cancelled->load(std::memory_order_relaxed); };
+        const bool immediate = nonblocking || cancelled != nullptr;
 #ifdef _WIN32
         handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
         OVERLAPPED overlapped{};
-        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking || cancelled != nullptr ? LOCKFILE_FAIL_IMMEDIATELY : 0u);
+        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0u) | (immediate ? LOCKFILE_FAIL_IMMEDIATELY : 0u);
         while (active()) {
             if (LockFileEx(handle, flags, 0, 1, 0, &overlapped)) return;
             contended = GetLastError() == ERROR_LOCK_VIOLATION;
@@ -443,7 +444,7 @@ public:
 #else
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (descriptor < 0) return;
-        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking || cancelled != nullptr ? LOCK_NB : 0);
+        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (immediate ? LOCK_NB : 0);
         while (active()) {
             if (::flock(descriptor, flags) == 0) return;
             contended = errno == EWOULDBLOCK || errno == EAGAIN;
@@ -884,10 +885,16 @@ public:
                 generations = failedInputGenerations;
                 if (activeInputGeneration) generations.insert(*activeInputGeneration);
             }
+            auto use = inputUse.lock();
             lock.unlock();
             if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
             if (inputJobs == 0) return;
-            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs, unresolvedGeneration,
+            if (!use) use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+            if (!use) {
+                std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; cannot claim the cache to save the shutdown marker\n", inputJobs);
+                return;
+            }
+            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs, unresolvedGeneration, use = std::move(use),
                                                 targets = std::vector(generations.begin(), generations.end())] {
                 std::filesystem::create_directories(inputs.parent_path());
                 auto markerLockPath = inputs;
