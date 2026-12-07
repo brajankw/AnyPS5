@@ -2833,7 +2833,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->probeCompiles = true;
         }
     }
-    if (!compileOnly && Graphics::BindlessImagesRequested()) {
+    if (Graphics::BindlessImagesRequested()) {
         const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, enabled.shaderSampledImageArrayDynamicIndexing == VK_TRUE, state->properties.limits.maxBoundDescriptorSets};
         Graphics::Context limits{};
         limits.limits = state->properties.limits;
