@@ -1273,6 +1273,20 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
+    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp)
+target_include_directories(agc_pipeline_inputs_check PRIVATE
+    ${LIBS_INCLUDE_DIR}
+    $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+    ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_inputs_check)
+if(MINGW)
+    target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
+endif()
+
 add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
 target_include_directories(agc_shader_precompile PRIVATE
         ${LIBS_INCLUDE_DIR}
@@ -1295,7 +1309,8 @@ if(MINGW)
 endif()
 configure_windows_unwind(agc_shader_precompile)
 
-add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL
+        tools/PipelineWarm.cpp tools/PipelineRetranslate.cpp tools/PipelineInputsCheck.cpp)
 target_include_directories(agc_pipeline_warm PRIVATE
         ${LIBS_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler
@@ -1311,19 +1326,20 @@ endif()
 if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "SkippedDispatchPrebuild" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
     add_dependencies(agc_driver_skipped_dispatch_prebuild_tests agc_pipeline_warm)
 endif()
-
-add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
-    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp)
-target_include_directories(agc_pipeline_inputs_check PRIVATE
-    ${LIBS_INCLUDE_DIR}
-    $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
-    ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
-)
-target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc)
-set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
-configure_windows_unwind(agc_pipeline_inputs_check)
-if(MINGW)
-    target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslateCompute.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "compute retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
@@ -1336,6 +1352,7 @@ target_include_directories(agc_journal_compute_bench PRIVATE
 target_link_libraries(agc_journal_compute_bench PRIVATE libSceAgcDriver libc $<$<PLATFORM_ID:Windows>:psapi>)
 set_target_properties(agc_journal_compute_bench PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_journal_compute_bench)
+
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC

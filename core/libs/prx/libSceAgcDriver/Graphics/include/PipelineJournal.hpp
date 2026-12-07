@@ -88,6 +88,7 @@ struct PipelineJournalCounters {
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
 struct JournalComputeRecipes {
     std::uint64_t sourceVersion = 0;

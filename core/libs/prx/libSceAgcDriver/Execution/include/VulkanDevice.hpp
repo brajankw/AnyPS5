@@ -114,6 +114,14 @@ public:
     PipelineWarmTotals WarmPipelineJournal();
     void CancelPipelineWarm();
     bool ProbesPipelineCompiles() const;
+    struct RetranslatedBuild {
+        enum class Outcome { Created, Journaled, Refused, Cancelled };
+        Outcome outcome;
+        std::string reason;
+        double milliseconds = 0;
+    };
+    [[nodiscard]] bool BindPipelineJournal();
+    [[nodiscard]] RetranslatedBuild BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
@@ -131,6 +139,7 @@ public:
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
     void WaitForPipelineJournalReplay();
+    bool CanPersistPipelineJournal() const;
     void SavePipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
