@@ -27,6 +27,7 @@ struct Module {
     std::multimap<std::uint32_t, std::uint32_t> users;
     std::map<std::uint32_t, std::uint32_t> constants;
     std::vector<std::uint32_t> results[2];
+    std::vector<std::uint32_t> branchConditions;
 };
 
 constexpr std::uint32_t ResultOpcodes[2] = {spv::OpFAdd, spv::OpFSub};
@@ -41,6 +42,7 @@ Module Parse(std::span<const std::uint32_t> words) {
         bool hasResult = false;
         bool hasType = false;
         spv::HasResultAndType(static_cast<spv::Op>(opcode), &hasResult, &hasType);
+        if (opcode == spv::OpBranchConditional && count >= 2) module.branchConditions.push_back(words[offset + 1]);
         if (hasResult && hasType && count >= 3) {
             const auto id = words[offset + 2];
             Instruction instruction{opcode, {words.begin() + static_cast<std::ptrdiff_t>(offset + 3), words.begin() + static_cast<std::ptrdiff_t>(offset + count)}};
@@ -124,6 +126,34 @@ alignas(256) constexpr std::array<std::uint32_t, 11> Chain{
     0xe0701000u, 0x80000801u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 17> Products{
+    0x34020084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
+    0x10100b04u, 0xd54b0008u, 0x041e0d08u, 0x56100d04u, 0x0e100b08u, 0xcc200008u, 0x04160908u,
+    0x7d8a0e80u, 0xd56f0008u, 0x041a0b08u,
+    0xe0701000u, 0x80000801u, 0xbf810000u,
+};
+
+bool ProductsBranchless() {
+    const auto module = Parse(Recompiled(Products));
+    std::uint32_t selects = 0;
+    for (const auto& [id, instruction] : module.definitions) {
+        if (instruction.opcode == spv::OpSelect && !instruction.operands.empty() && NanTest(module, instruction.operands[0])) ++selects;
+    }
+    std::uint32_t branches = 0;
+    for (const auto condition : module.branchConditions) {
+        if (NanTest(module, condition)) ++branches;
+    }
+    if (selects < 6u) {
+        std::printf("FAIL: the f32 product module selects on %u NaN tests, expected at least 6\n", selects);
+        return false;
+    }
+    if (branches != 0u) {
+        std::printf("FAIL: the f32 product module branches on %u NaN tests, expected none\n", branches);
+        return false;
+    }
+    return true;
+}
+
 }
 
 int main() {
@@ -145,7 +175,8 @@ int main() {
                 }
             }
         }
-        std::printf(passed ? "PASS: every f32 add and sub result passes one NaN select\n" : "f32 NaN result selects: FAILED\n");
+        passed = ProductsBranchless() && passed;
+        std::printf(passed ? "PASS: every f32 add and sub result passes one NaN select, and f32 products repair NaN without a branch\n" : "f32 NaN result selects: FAILED\n");
         return passed ? 0 : 1;
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
