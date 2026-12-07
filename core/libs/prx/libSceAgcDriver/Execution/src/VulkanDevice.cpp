@@ -3485,7 +3485,7 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
             }
             if (!admission->Admitted()) {
                 settle(true);
-                return ComputePrebuildOutcome::Failed;
+                return ComputePrebuildOutcome::Pending;
             }
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
