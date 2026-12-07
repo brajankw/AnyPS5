@@ -1792,6 +1792,7 @@ struct PipelineStore {
         std::shared_future<std::shared_ptr<Pipeline>> result = promise.get_future().share();
     };
     std::unordered_map<std::uint64_t, std::shared_ptr<Build>> building;
+    std::set<VkDevice> retired;
     std::size_t queuedBuilds = 0;
     HandoverPipelineCounters handover;
     static constexpr std::size_t BaseEntries = 1024;
@@ -1931,6 +1932,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
+        if (!buildingRequest && !store.retired.empty()) store.retired.erase(context.device);
         bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
@@ -1956,7 +1958,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             if (found->second->queued) {
                 claim = found->second;
                 claim->queued = false;
-                --store.queuedBuilds;
                 ++(buildingRequest ? store.handover.prebuilt : store.handover.takenOver);
             } else {
                 joined = found->second->result;
@@ -2231,6 +2232,17 @@ namespace {
 struct RequestedPipeline {
     std::unique_ptr<DeferredPipelineBuild> build;
     std::shared_ptr<PipelineStore::Build> claim;
+    bool reserved = false;
+
+    RequestedPipeline() = default;
+    RequestedPipeline(const RequestedPipeline&) = delete;
+    RequestedPipeline& operator=(const RequestedPipeline&) = delete;
+    ~RequestedPipeline() {
+        if (!reserved) return;
+        auto& store = Pipelines();
+        std::lock_guard lock(store.mutex);
+        --store.queuedBuilds;
+    }
 };
 
 constexpr std::size_t MaximumQueuedRequests = 32;
@@ -2240,7 +2252,6 @@ void dropRequest(PipelineStore& store, std::uint64_t hash, const std::shared_ptr
     const auto found = store.building.find(hash);
     if (found == store.building.end() || found->second != claim || !claim->queued) return;
     store.building.erase(found);
-    --store.queuedBuilds;
     ++store.handover.dropped;
 }
 
@@ -2288,6 +2299,10 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
             ++refused;
             return Known::Refused;
         }
+        if (store.retired.contains(context.device)) {
+            ++store.handover.refused[static_cast<std::size_t>(HandoverRefusal::Retired)];
+            return Known::Refused;
+        }
         if (const auto found = store.index.find(hash); found != store.index.end()) {
             if (!std::ranges::equal(found->second->key, key)) {
                 ++refused;
@@ -2325,6 +2340,7 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
         job->claim->queued = true;
         store.building.emplace(hash, job->claim);
         ++store.queuedBuilds;
+        job->reserved = true;
         ++store.handover.requested;
     }
     if (submit([job] { buildRequested(*job); })) return true;
@@ -2375,13 +2391,13 @@ void ClearCachedPipelines(VkDevice device) {
     std::vector<std::shared_future<std::shared_ptr<Pipeline>>> running;
     {
         std::lock_guard lock(store.mutex);
+        store.retired.insert(device);
         for (auto it = store.building.begin(); it != store.building.end();) {
             if (it->second->device != device) {
                 ++it;
                 continue;
             }
             if (!it->second->queued) running.push_back(it->second->result);
-            else --store.queuedBuilds;
             it = store.building.erase(it);
         }
     }
