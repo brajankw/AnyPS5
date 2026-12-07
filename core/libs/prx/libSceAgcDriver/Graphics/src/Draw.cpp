@@ -4703,10 +4703,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 });
             }
             if (binding.resident != nullptr) {
-                timer.phase(PhaseReadTarget);
                 binding.proxied = color.blendProxy || AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED;
-                targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView(blendProxyMapping(color)) : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
-                continue;
+                if (binding.proxied || binding.resident->AllowsViewFormat(color.format)) {
+                    timer.phase(PhaseReadTarget);
+                    targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView(blendProxyMapping(color)) : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
+                    continue;
+                }
+                binding.resident.reset();
             }
             if (color.blendProxy) {
                 char detail[160];
