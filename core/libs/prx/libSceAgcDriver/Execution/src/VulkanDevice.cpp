@@ -3655,6 +3655,7 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
                 waiting = state->computePipelinesWaiting.size();
             }
             if (deferred) {
+                if (state->persistPipelines && Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
                 std::fprintf(stderr, "[pipeline-compile] a background compute build of %zu SPIR-V words waits for host memory: it needs about %llu MiB for itself%s and the compiles in flight, and %llu MiB are usable; its dispatches are skipped until it is built (%zu builds waiting)\n", shader.spirv.size(), static_cast<unsigned long long>(admission->Needed() >> 20u), roomAtUse ? ", one like it at use" : "", static_cast<unsigned long long>(admission->Usable() >> 20u), waiting);
                 return ComputePrebuildOutcome::Pending;
             }
