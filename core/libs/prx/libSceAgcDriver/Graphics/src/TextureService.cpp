@@ -43,6 +43,8 @@ double Milliseconds(std::uint64_t nanoseconds) {
     return static_cast<double>(nanoseconds) / 1.0e6;
 }
 
+constexpr std::uint32_t MappingAttempts = 4u;
+
 constexpr std::array<const char*, static_cast<std::size_t>(BindlessRefusalKind::Count)> RefusalKindNames{"storage", "msaa", "compare", "unmapped", "no-mode", "sampler", "interface", "other"};
 
 static_assert(TextureService::MaxRejectionDetails + 1u < Abi::FaultFlag, "a fault record must be able to name every retained rejection");
@@ -797,34 +799,51 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 if (deferFull) missPendingKeys.erase(item.key);
                 continue;
             }
-            lock.unlock();
-            const auto serial = memory->MappingSerial();
-            if (!item.refusal.empty() && !item.permanent && item.mappingSerial != serial) {
-                item = prepare(item.key);
-            }
             BindlessResolution resolution;
-            std::string refusal = item.refusal;
-            if (refusal.empty()) {
-                try {
-                    resolution = settle(item);
-                } catch (const VulkanCallError& error) {
-                    if (error.AllocationFailed()) {
-                        lock.lock();
-                        throw;
-                    }
-                    refusal = error.what();
-                } catch (const std::runtime_error& error) {
-                    refusal = error.what();
-                    resolution = {};
+            std::string refusal;
+            bool current = false;
+            for (std::uint32_t attempt = 0; !current && attempt < MappingAttempts; ++attempt) {
+                lock.unlock();
+                const auto serial = memory->MappingSerial();
+                if (attempt != 0u || (!item.refusal.empty() && !item.permanent && item.mappingSerial != serial)) {
+                    item = prepare(item.key);
                 }
+                refusal = item.refusal;
+                if (refusal.empty()) {
+                    try {
+                        resolution = settle(item);
+                    } catch (const VulkanCallError& error) {
+                        if (error.AllocationFailed()) {
+                            lock.lock();
+                            throw;
+                        }
+                        refusal = error.what();
+                    } catch (const std::runtime_error& error) {
+                        refusal = error.what();
+                        resolution = {};
+                    }
+                }
+                lock.lock();
+                const auto refusalSerial = item.refusal.empty() ? serial : item.mappingSerial;
+                current = refusal.empty() || (item.permanent && refusal == item.refusal) || refusalSerial == memory->MappingSerial();
             }
-            lock.lock();
+            const auto keep = [&] {
+                if (deferred != index) prepared[deferred] = std::move(item);
+                ++deferred;
+            };
+            if (!current) {
+                if (deferFull) {
+                    keep();
+                } else {
+                    missPendingKeys.insert(item.key);
+                    missBatches.emplace_back().push_back(std::move(item));
+                }
+                continue;
+            }
             bool retryProducer = false;
             if (!refusal.empty()) {
                 resolution = {};
                 const bool permanent = item.permanent && refusal == item.refusal;
-                const auto refusalSerial = item.refusal.empty() ? serial : item.mappingSerial;
-                Require(permanent || refusalSerial == memory->MappingSerial(), "the texture mapping changed during bindless key resolution");
                 if (!permanent && item.address != 0u && item.bytes != 0u) {
                     BindlessProducerQuery query{&resolution, item.address, item.address + item.bytes};
                     resolver->ScanProducers(std::span(&query, 1));
@@ -838,8 +857,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             }
             const auto retry = [&] {
                 if (!deferFull) throw;
-                if (deferred != index) prepared[deferred] = std::move(item);
-                ++deferred;
+                keep();
             };
             try {
                 install(item.key, std::move(resolution), recorder);

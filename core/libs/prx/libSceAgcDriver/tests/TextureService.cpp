@@ -610,6 +610,11 @@ public:
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
         ++commits;
         if (std::exchange(failCommit, false)) Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
+        if (remapOnCommit != 0u) {
+            --remapOnCommit;
+            memory.Remap();
+            throw std::runtime_error("AGC graphics: the test mapping moved while the T# was committed");
+        }
         if (producer && *producer == prepared.address && refuseWhilePending) throw std::runtime_error("test surface has unresolved producer results");
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
@@ -646,6 +651,7 @@ public:
     void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
 
     bool failCommit = false;
+    std::uint32_t remapOnCommit = 0;
 #ifdef APS5_AGC_ALLOCATION_COUNT
     int failAllocation = -1;
 #endif
@@ -1259,6 +1265,44 @@ void retryTests(const Device& device) {
     Require(evicted > 16u, "the window was opened without retiring one of its own keys: " + std::to_string(evicted) + " entries evicted");
     recorder.Sync();
     std::cout << "full key table retried: " << evicted << " idle entries retired over several passes until a key of the full window was retired\n";
+}
+
+void mappingRaceTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.mask = 63u;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr std::uint32_t Attempts = 4u;
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+    fixture.resolver->remapOnCommit = 2u * Attempts;
+    service.Serve(served, recorder);
+    Require(fixture.resolver->remapOnCommit == 0u, "the table commit and the miss commit did not both retry the key against the moving mapping");
+    Require(!service.Find(fixture.Key(0u)).has_value() && service.Totals().refused == 0u, "a key refused against a mapping that moved was installed");
+    service.Serve(served, recorder);
+    const auto first = service.Find(fixture.Key(0u));
+    Require(first.has_value() && first->fault == 0u, "the key left unresolved by a moving mapping did not resolve on the next commit");
+    const auto before = service.Totals();
+    fixture.Dispatch(recorder, 0x820u);
+    fixture.resolver->remapOnCommit = 2u * Attempts;
+    Present(service, recorder);
+    const auto raced = service.Totals();
+    Require(fixture.resolver->remapOnCommit == 0u && raced.misses - before.misses == fixture.mask, "the miss commit at present did not retry the missed keys against the moving mapping");
+    Require(raced.created - before.created == fixture.mask - 2u && raced.refused == 0u, "the present did not leave exactly the two raced keys unresolved");
+    Present(service, recorder);
+    for (std::uint32_t record = 0; record <= fixture.mask; ++record) {
+        const auto value = service.Find(fixture.Key(record));
+        Require(value.has_value() && value->fault == 0u, "a missed key left unresolved by a moving mapping did not resolve on the next commit: record " + std::to_string(record));
+    }
+    service.Serve(served, recorder);
+    fixture.Dispatch(recorder, 0x821u);
+    Present(service, recorder);
+    Require(service.Totals().misses == raced.misses, "a key resolved after the mapping moved missed again");
+    Require(fixture.Check("keys resolved after the mapping moved", [](std::uint32_t) { return true; }) == 0u, "a key resolved after the mapping moved samples differently from a quiet resolution");
+    std::cout << "mapping moved during key resolution: no refusal installed, " << fixture.mask + 1u << " keys resolved on the next commit\n";
 }
 
 void pendingProducerTests(const Device& device) {
@@ -2307,6 +2351,7 @@ int main(int argc, char** argv) {
         rewrittenServedTablesTests(*device);
         pendingMissTests(*device);
         retryTests(*device);
+        mappingRaceTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);
