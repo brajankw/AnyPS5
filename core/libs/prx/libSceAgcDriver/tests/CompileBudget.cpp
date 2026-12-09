@@ -452,6 +452,24 @@ void CheckBackgroundThatNeverFitsIsSkipped() {
     Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile that leaves no room for one like it at use with nothing in flight was not skipped");
 }
 
+void CheckBuildWithoutUseNeedsRoomForItselfOnly() {
+    const auto small = CompileMemory::EstimateHostBytes(MiB);
+    const auto reserve = 10 * GiB;
+    std::atomic<std::uint64_t> free{reserve + small};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{free.load()}; }, 1ms, reserve);
+    {
+        const CompileMemory::Background alone(memory, MiB, {}, false, false);
+        Require(alone.Admitted() && alone.Needed() == small, "a build ahead that is never built at use was not admitted with room for itself only");
+    }
+    {
+        const CompileMemory::Background withUse(memory, MiB, {}, false);
+        Require(!withUse.Admitted() && withUse.Needed() == 2 * small, "a build ahead that can be built at use was admitted without room for one like it at use");
+    }
+    free = reserve + small - 1;
+    const CompileMemory::Background tooSmall(memory, MiB, {}, false, false);
+    Require(!tooSmall.Admitted(), "a build ahead that is never built at use was admitted below room for itself");
+}
+
 void CheckRefusalWithoutWaitLeavesTheSlot() {
     std::atomic<std::uint64_t> headroom{2 * ModuleCost};
     CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
@@ -818,6 +836,7 @@ int main() {
         CheckFirstBuildKeepsTheReserve();
         CheckGiantsByFreeMemory();
         CheckLargestSeenDoesNotRaiseTheBar();
+        CheckBuildWithoutUseNeedsRoomForItselfOnly();
         CheckRefusalWithoutWaitLeavesTheSlot();
         CheckBuildCountLimit();
         CheckHoldsStartInOrder();

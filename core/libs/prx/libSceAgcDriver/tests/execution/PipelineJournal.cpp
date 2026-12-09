@@ -465,11 +465,11 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     Require(foregroundCreateCalls.load(std::memory_order_relaxed) == 1 && device.HasComputePipeline(shader), "the fallback did not build exactly one foreground base pipeline");
 }
 
-void CompileReserveTest(AgcDriver::VulkanDevice& device) {
+ShaderRecompiler::RecompileResult CompileReserveTest(AgcDriver::VulkanDevice& device) {
     device.WaitForPipelineJournalReplay();
     Block output(BlockBytes);
     std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
-    const auto code = ComputeCode(0);
+    const auto code = ComputeCode(0x100u + std::random_device{}() % 0x0fffff00u);
     const auto shader = CompileCompute(device, code, AddressWords(output), 32);
     const auto address = reinterpret_cast<std::uintptr_t>(code.data());
     Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the first compute prebuild was not queued");
@@ -479,8 +479,9 @@ void CompileReserveTest(AgcDriver::VulkanDevice& device) {
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
-    ExpectConstantStore(output, "the foreground pipeline did not run");
+    Require(std::any_of(output.data, output.data + NarrowConstantStoreFixture::Threads * NarrowConstantStoreFixture::LaneBytes, [](auto value) { return value != NarrowConstantStoreFixture::Fill; }), "the foreground pipeline did not run");
     AgcDriver::Graphics::FlushPipelineJournal();
+    return shader;
 }
 
 void KeepVulkanDriversLoaded() {
@@ -1762,10 +1763,12 @@ int main(int argc, char** argv) {
         } cleanup{externalDirectory ? std::filesystem::path{} : directory};
         KeepVulkanDriversLoaded();
         if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
+            SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
+            ShaderRecompiler::RecompileResult built;
             {
                 const auto device = OpenVulkanTestDevice();
                 if (!device) return VulkanTestSkipped;
-                CompileReserveTest(*device);
+                built = CompileReserveTest(*device);
             }
             const auto before = Snapshot().journal;
             const auto replayDevice = OpenVulkanTestDevice();
@@ -1774,6 +1777,13 @@ int main(int argc, char** argv) {
             const auto after = Snapshot().journal;
             Require(after.replayMemoryRefused == before.replayMemoryRefused + 1, "the journal did not count the replay refused for host memory");
             Require(after.replayPresent == before.replayPresent && after.replayedCompute == before.replayedCompute, "the refused replay counted as present or built");
+            if (replayDevice->ProbesPipelineCompiles()) {
+                Require(replayDevice->ComputePipelineAhead(built) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the replay device did not hand out the refused pipeline for a build ahead");
+                Require(replayDevice->PrebuildComputePipeline(built) == AgcDriver::VulkanDevice::ComputePrebuildOutcome::Built && replayDevice->HasComputePipeline(built), "a build ahead whose pipeline was in the driver cache was not built while host memory refused builds ahead");
+                Require(replayDevice->ComputePipelineAhead(built) == AgcDriver::VulkanDevice::PipelineAhead::Built, "a build ahead found in the driver cache was not installed as a built pipeline");
+            } else {
+                std::puts("skipped the driver cache probe: the device lacks pipelineCreationCacheControl");
+            }
             std::puts("pipeline compile reserve and replay totals passed");
             return 0;
         }

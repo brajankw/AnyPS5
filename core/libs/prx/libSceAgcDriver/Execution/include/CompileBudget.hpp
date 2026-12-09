@@ -194,7 +194,7 @@ public:
 
     class Background {
     public:
-        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, bool wait = true) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, bool wait = true, bool roomAtUse = true) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
             std::unique_lock lock(memory.mutex);
             bool fits = false;
             const auto decided = [&] {
@@ -205,14 +205,14 @@ public:
                 const auto unlimited = std::numeric_limits<std::uint64_t>::max();
                 const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
                 usable = std::min(host, job.value_or(unlimited));
-                needed = 2 * bytes + memory.backgroundBytes + memory.foregroundBytes;
+                needed = (roomAtUse ? 2 : 1) * bytes + memory.backgroundBytes + memory.foregroundBytes;
                 fits = memory.retrying == 0 && (!available || *available >= memory.reserve) && needed <= usable;
                 if (fits) return true;
                 if (wait && (memory.background != 0 || memory.foreground != 0)) return false;
                 const auto now = std::chrono::steady_clock::now();
                 if (++memory.skipped == 1 || now - memory.refusalReported >= RefusalReportEvery) {
                     memory.refusalReported = now;
-                    std::fprintf(stderr, "[pipeline-compile] %llu background compiles refused for host memory so far; the latest needed about %llu MiB for itself and one like it at use, and %llu MiB were usable after reserve and job limits\n", static_cast<unsigned long long>(memory.skipped), static_cast<unsigned long long>(needed >> 20u), static_cast<unsigned long long>(usable >> 20u));
+                    std::fprintf(stderr, "[pipeline-compile] %llu background compiles refused for host memory so far; the latest needed about %llu MiB for itself%s and the compiles in flight, and %llu MiB were usable after reserve and job limits\n", static_cast<unsigned long long>(memory.skipped), static_cast<unsigned long long>(needed >> 20u), roomAtUse ? ", one like it at use" : "", static_cast<unsigned long long>(usable >> 20u));
                 }
                 return true;
             };

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <random>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -145,7 +146,9 @@ int CheckRefusedBuildAheadWaits() {
     auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
     ShaderRecompiler::RecompileResult waiting;
-    waiting.spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 18u, 0u};
+    std::random_device random;
+    waiting.spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010000u, 0u, 7u, 0u, 0x00020011u, 1u, 0x0003000eu, 0u, 1u, 0x0005000fu, 5u, 1u, 0x6e69616du, 0u, 0x00060010u, 1u, 17u, 1u + random() % 64u, 1u, 1u,
+        0x00020013u, 2u, 0x00030021u, 3u, 2u, 0x00040015u, 4u, 32u, 0u, 0x0004002bu, 4u, 5u, random(), 0x00050036u, 2u, 1u, 0u, 3u, 0x000200f8u, 6u, 0x000100fdu, 0x00010038u};
     waiting.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
     Require(device->ComputePipelineAhead(waiting) == Ahead::Start, "a compute pipeline that is not built yet was not handed out for a build ahead");
     auto& memory = AgcDriver::PipelineCompileMemory();
