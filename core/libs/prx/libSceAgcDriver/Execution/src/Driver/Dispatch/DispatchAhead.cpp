@@ -153,6 +153,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
     static const bool prebuildGraphicsQueue = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr;
     const bool prebuildOnly = submission.queue == 0 && (!allQueues || pipelineDispatch());
     static const bool probing = std::getenv("APS5_PROBE_DISPATCH") != nullptr;
+    const bool walkPrepared = PrebuildPreparedAhead();
     if (!prebuildOnly && (!gateOpen || from < skippedEmptyIndirectEnd())) return;
     if (prebuildOnly && (!prebuildGraphicsQueue || probing || AsyncDrawCompile() || from < PrebuiltUntil())) return;
     if (prebuildOnly && !WalkingAhead()) {
@@ -302,7 +303,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         } else if (opcode == 0x15 || opcode == 0x16) {
             if (count < (opcode == 0x15 ? 5u : 3u) || resolved.contains(cursor)) break;
             if (prebuildOnly) {
-                bool unprepared = false;
+                bool walk = false;
                 const auto low = scratch.shader.find(0x20c);
                 const auto high = scratch.shader.find(0x20d);
                 if (low != scratch.shader.end() && high != scratch.shader.end()) {
@@ -311,13 +312,13 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                         const auto program = submission.shaders != nullptr ? ProgramSnapshot(*submission.shaders, address, {0}) : ReadRawShader(address);
                         if (program->type == 0) {
                             std::lock_guard lock(program->prepared->mutex);
-                            unprepared = !program->prepared->pending && program->prepared->entries.empty();
+                            walk = !program->prepared->pending && (walkPrepared || program->prepared->entries.empty());
                         }
                     } catch (const std::exception&) {
-                        unprepared = false;
+                        walk = false;
                     }
                 }
-                if (unprepared) {
+                if (walk) {
                     currentPacketOffset() = cursor;
                     try {
                         if (opcode == 0x15) dispatch(scratch, packet, submission);
@@ -449,6 +450,19 @@ void Driver::reportGroupCapture(std::uint32_t queue) {
                                          static_cast<unsigned long long>(stats.failures), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.labelOverlaps), static_cast<unsigned long long>(stats.writtenBefore), static_cast<unsigned long long>(stats.unknownWrites), static_cast<unsigned long long>(stats.deviceRejects), static_cast<unsigned long long>(stats.argumentMismatches));
     stats = GroupCaptureStats{};
     stats.reported = now;
+    if (!PrebuildPreparedAhead()) return;
+    static std::atomic<std::int64_t> aheadReported{0};
+    const auto tick = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+    auto last = aheadReported.load(std::memory_order_relaxed);
+    if (tick - last < 10 || !aheadReported.compare_exchange_strong(last, tick, std::memory_order_relaxed)) return;
+    const auto requested = AheadPrebuilds(AheadPrebuild::Requested);
+    const auto built = AheadPrebuilds(AheadPrebuild::Built);
+    const auto present = AheadPrebuilds(AheadPrebuild::Present);
+    const auto failed = AheadPrebuilds(AheadPrebuild::Failed);
+    const auto pipelines = VulkanDevice::ComputePipelineCounts();
+    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] compute prebuilds requested ahead since start: %llu requested, %llu prebuilt, %llu found built, %llu failed, %llu waiting or left to their dispatch; compute pipelines since start: %llu created, %llu ahead, %llu joined at use\n",
+                                         static_cast<unsigned long long>(requested), static_cast<unsigned long long>(built), static_cast<unsigned long long>(present), static_cast<unsigned long long>(failed), static_cast<unsigned long long>(requested - std::min(requested, built + present + failed)),
+                                         static_cast<unsigned long long>(pipelines.created), static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.joined));
 }
 
 }

@@ -878,9 +878,25 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         ++groupStats.resolved;
         if (cached) ++groupStats.resolvedHits;
         if (!cached && compiledResult != nullptr && !localDevice->HasComputePipeline(*compiledResult)) {
-            SubmitComputePrebuild([localDevice, compiledResult, address] {
-                try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
-            });
+            if (!PrebuildPreparedAhead()) {
+                SubmitComputePrebuild([localDevice, compiledResult, address] {
+                    try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+                });
+            } else if (localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+                try {
+                    SubmitComputePrebuild([localDevice, compiledResult, address] {
+                        auto outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
+                        try { outcome = localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+                        if (outcome == VulkanDevice::ComputePrebuildOutcome::Built) NoteAheadPrebuild(AheadPrebuild::Built);
+                        else if (outcome == VulkanDevice::ComputePrebuildOutcome::Present) NoteAheadPrebuild(AheadPrebuild::Present);
+                        else if (outcome == VulkanDevice::ComputePrebuildOutcome::Failed) NoteAheadPrebuild(AheadPrebuild::Failed);
+                    });
+                } catch (...) {
+                    localDevice->AbandonComputePipelineAhead(*compiledResult);
+                    throw;
+                }
+                NoteAheadPrebuild(AheadPrebuild::Requested);
+            }
         }
         return;
     }

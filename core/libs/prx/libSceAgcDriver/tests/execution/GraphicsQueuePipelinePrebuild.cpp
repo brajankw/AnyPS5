@@ -107,7 +107,7 @@ void SetShaderRegister(std::vector<std::uint32_t>& words, std::uint32_t offset, 
 
 alignas(256) std::array<std::uint32_t, 4> ProgramRegisters{};
 
-void Dispatch(std::vector<std::uint32_t>& words, const void* code, std::initializer_list<std::uint32_t> userData, bool programFromList) {
+void Dispatch(std::vector<std::uint32_t>& words, const void* code, std::initializer_list<std::uint32_t> userData, bool programFromList, std::uint32_t initiator) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(code));
     const std::array<std::uint32_t, 4> program{0x20cu, static_cast<std::uint32_t>(address >> 8u), 0x20du, static_cast<std::uint32_t>(address >> 40u) & 0xffu};
     if (programFromList) {
@@ -122,7 +122,7 @@ void Dispatch(std::vector<std::uint32_t>& words, const void* code, std::initiali
     SetShaderRegister(words, 0x213, static_cast<std::uint32_t>(userData.size()) << 1u);
     std::uint32_t offset = 0x240;
     for (const auto value : userData) SetShaderRegister(words, offset++, value);
-    words.insert(words.end(), {0xc0031500u, 1, 1, 1, 0x8041u});
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, initiator});
 }
 
 void WriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target, std::uint32_t value) {
@@ -137,8 +137,8 @@ void Prepare(Slot& slot, std::uint32_t value) {
     slot.outputDescriptor = {Low(slot.output.data()), High(slot.output.data()) & 0xffffu, static_cast<std::uint32_t>(sizeof(slot.output)), 0x31016facu};
 }
 
-void DispatchSlot(std::vector<std::uint32_t>& words, Slot& slot, const void* code, bool programFromList = false) {
-    Dispatch(words, code, {Low(slot.table.data()), High(slot.table.data()), Low(slot.outputDescriptor.data()), High(slot.outputDescriptor.data())}, programFromList);
+void DispatchSlot(std::vector<std::uint32_t>& words, Slot& slot, const void* code, bool programFromList = false, std::uint32_t initiator = 0x8041u) {
+    Dispatch(words, code, {Low(slot.table.data()), High(slot.table.data()), Low(slot.outputDescriptor.data()), High(slot.outputDescriptor.data())}, programFromList, initiator);
     WriteData(words, &slot.done, 1);
 }
 
@@ -235,14 +235,16 @@ int main(int argc, char** argv) {
         const bool refused = argc == 2 && std::string_view(argv[1]) == "refused";
         const bool registerList = argc == 2 && std::string_view(argv[1]) == "register-list";
         const bool reused = argc == 2 && std::string_view(argv[1]) == "reused-address";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused, "unknown prebuild fixture mode");
+        const bool prepared = argc == 2 && std::string_view(argv[1]) == "prepared";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
             output = std::make_shared<ReadyOutput>(eopFlip);
             AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
         }
-        const bool prebuild = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr;
+        const char* walkPrepared = std::getenv("APS5_GRAPHICS_QUEUE_PREBUILD_PREPARED");
+        const bool prebuild = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr && (!prepared || (walkPrepared != nullptr && std::string_view(walkPrepared) == "1"));
         Prepare(Slots[2], 0x9abcu);
         std::vector<std::uint32_t> warm;
         DispatchSlot(warm, Slots[2], ReaderCode.data());
@@ -250,6 +252,16 @@ int main(int argc, char** argv) {
         Require(sceAgcDriverSubmitAcb(0x28, &warmPacket) == 0, "the warm-up submit failed");
         WaitDone(Slots[2], "the warm-up dispatch did not finish");
         Require(Slots[2].output[0] == 0x9abcu, "the warm-up dispatch stored " + std::to_string(Slots[2].output[0]));
+        if (prepared) {
+            Prepare(Slots[3], 0xdef0u);
+            std::vector<std::uint32_t> warmNew;
+            DispatchSlot(warmNew, Slots[3], NewReaderCode.data());
+            Packet warmNewPacket{warmNew.data(), static_cast<std::uint32_t>(warmNew.size()), 0, {}};
+            Require(sceAgcDriverSubmitAcb(0x28, &warmNewPacket) == 0, "the warm-up submit of the second program failed");
+            WaitDone(Slots[3], "the warm-up dispatch of the second program did not finish");
+            Require(Slots[3].output[0] == 0xdef0u && Slots[3].output[1] == 0xdef0u, "the warm-up dispatch of the second program stored " + std::to_string(Slots[3].output[0]) + " and " + std::to_string(Slots[3].output[1]));
+            AgcDriverWaitIdle_nid_postfix();
+        }
         Prepare(Slots[0], 0x1234u);
         Prepare(Slots[1], 0x5678u);
         std::vector<std::uint32_t> words;
@@ -266,7 +278,7 @@ int main(int argc, char** argv) {
         }
         DispatchSlot(words, Slots[0], ReaderCode.data());
         words.insert(words.end(), {0xc0053c00u, 0x13u, Low(&Gate), High(&Gate), 1u, 0xffffffffu, 0x19u});
-        DispatchSlot(words, Slots[1], reused ? ReusedCode.data() : NewReaderCode.data(), registerList);
+        DispatchSlot(words, Slots[1], reused ? ReusedCode.data() : NewReaderCode.data(), registerList, prepared ? 0x0041u : 0x8041u);
         if (refused) Slots[1].outputDescriptor[3] = 0xffffffffu;
         const auto before = VulkanDevice::ComputePipelineCounts();
         const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix();
@@ -309,7 +321,7 @@ int main(int argc, char** argv) {
         const auto waiting = VulkanDevice::ComputePipelineCounts();
         Require(Slots[1].done == 0, "the dispatch behind the wait ran before the wait passed");
         if (prebuild) {
-            Require(waiting.created == before.created + 1, "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: " + std::to_string(waiting.created - before.created) + " pipelines created");
+            Require(waiting.created == before.created + 1, std::string(prepared ? "queue 0 did not build the pipeline of a new variant of a prepared program behind a wait while the worker waited: " : "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: ") + std::to_string(waiting.created - before.created) + " pipelines created");
             Require(waiting.ahead > before.ahead, "the pipeline of the dispatch behind the wait was not built ahead");
         } else {
             Require(waiting.created == before.created, "queue 0 built " + std::to_string(waiting.created - before.created) + " pipelines before the wait passed with the prebuild turned off");
@@ -359,7 +371,7 @@ int main(int argc, char** argv) {
             Require(Slots[1].output[0] == 0x2222u && Slots[1].output[1] == 0x2222u && Slots[1].output[2] == 0x2222u, "the program written over the walked address stored " + std::to_string(Slots[1].output[0]) + ", " + std::to_string(Slots[1].output[1]) + " and " + std::to_string(Slots[1].output[2]));
             AgcDriverWaitIdle_nid_postfix();
         }
-        std::cout << "graphics queue pipeline prebuild test passed (prebuild " << (prebuild ? "on" : "off") << ")\n";
+        std::cout << "graphics queue pipeline prebuild test passed (" << (prepared ? "new variant of a prepared program, " : "") << "prebuild " << (prebuild ? "on" : "off") << ")\n";
         AgcDriverWaitIdle_nid_postfix();
         if (eopFlip) Require(FlipLabel == 1u && FlipCalls.load(std::memory_order_acquire) == 1, "the EOP release or flip did not complete");
         if (output) AgcDriverUnregisterVideoOutput_nid_postfix(Handle, output);

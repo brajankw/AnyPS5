@@ -36,6 +36,10 @@ bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::chrono::milliseconds AsyncDispatchWait();
 std::chrono::milliseconds AsyncComputeWait();
+bool PrebuildPreparedAhead();
+enum class AheadPrebuild : std::size_t { Requested, Built, Present, Failed, Count };
+void NoteAheadPrebuild(AheadPrebuild what);
+std::uint64_t AheadPrebuilds(AheadPrebuild what);
 
 class SlidingWaitBudget {
 public:

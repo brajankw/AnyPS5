@@ -146,6 +146,28 @@ std::chrono::milliseconds AsyncComputeWait() {
     return wait;
 }
 
+bool PrebuildPreparedAhead() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_GRAPHICS_QUEUE_PREBUILD_PREPARED");
+        return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
+    }();
+    return enabled;
+}
+
+namespace {
+
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(AheadPrebuild::Count)> aheadPrebuilds{};
+
+}
+
+void NoteAheadPrebuild(AheadPrebuild what) {
+    aheadPrebuilds[static_cast<std::size_t>(what)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t AheadPrebuilds(AheadPrebuild what) {
+    return aheadPrebuilds[static_cast<std::size_t>(what)].load(std::memory_order_relaxed);
+}
+
 SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}
 
 SlidingWaitBudget::Grant SlidingWaitBudget::Take(Clock::time_point now) {
