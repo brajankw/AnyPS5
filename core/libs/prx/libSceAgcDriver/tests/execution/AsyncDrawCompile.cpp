@@ -1,4 +1,5 @@
 #include "Optimization/ResourceProgram.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -132,6 +133,37 @@ void CheckFailedBuildAhead() {
     Require(device->ComputePipelineAhead(abandoned) == Ahead::Start, "a second compute pipeline was not handed out for a build ahead");
     device->AbandonComputePipelineAhead(abandoned);
     Require(device->ComputePipelineAhead(abandoned) == Ahead::Unavailable, "an abandoned build ahead left its compute pipeline queued");
+}
+
+bool BuildsAheadRefusedForMemory() {
+    const AgcDriver::CompileMemory::Background probe(AgcDriver::PipelineCompileMemory(), 0, {}, false);
+    return !probe.Admitted();
+}
+
+int CheckRefusedBuildAheadWaits() {
+    using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
+    auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    ShaderRecompiler::RecompileResult waiting;
+    waiting.spirv = std::vector<std::uint32_t>{0x07230203u, 0x00010300u, 0u, 18u, 0u};
+    waiting.runtimeAbiVersion = ShaderRecompiler::RuntimeAbi::Version;
+    Require(device->ComputePipelineAhead(waiting) == Ahead::Start, "a compute pipeline that is not built yet was not handed out for a build ahead");
+    auto& memory = AgcDriver::PipelineCompileMemory();
+    const auto refusedBefore = memory.Skipped();
+    auto* const built = device.get();
+    AgcDriver::DriverDetail::SubmitComputePrebuild([built, &waiting] {
+        try { built->PrebuildComputePipeline(waiting); } catch (...) {}
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (memory.Skipped() < refusedBefore + 3 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Require(memory.Skipped() >= refusedBefore + 3, "a build ahead refused for host memory was not tried again (" + std::to_string(memory.Skipped() - refusedBefore) + " refusals)");
+    Require(device->ComputePipelineAhead(waiting) == Ahead::Building, "a build ahead refused for host memory left the queue, so its dispatches would build the pipeline at use");
+    Require(!device->AwaitComputePipelineAhead(waiting, std::chrono::steady_clock::now() + std::chrono::milliseconds(20)), "a dispatch went ahead while its build ahead waited for host memory");
+    const auto start = std::chrono::steady_clock::now();
+    AgcDriver::DriverDetail::CloseRegistrationPreparation();
+    const auto closing = std::chrono::steady_clock::now() - start;
+    Require(closing < std::chrono::seconds(2), "closing the prebuild pool waited " + Ms(closing) + " for a build ahead waiting for host memory");
+    return 0;
 }
 
 void CheckNonBlockingInvocationPreparation() {
@@ -273,6 +305,12 @@ void CheckNonBlockingInvocationPreparation() {
 
 int main() {
     try {
+        if (BuildsAheadRefusedForMemory()) {
+            const int code = CheckRefusedBuildAheadWaits();
+            AgcDriverShutdown_nid_postfix();
+            if (code == 0) std::printf("async draw compile tests passed (builds ahead refused for host memory wait in the queue)\n");
+            return code;
+        }
         CheckSlidingWaitBudget();
         CheckFailedBuildAhead();
         CheckNonBlockingInvocationPreparation();

@@ -475,7 +475,7 @@ void CompileReserveTest(AgcDriver::VulkanDevice& device) {
     Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the first compute prebuild was not queued");
     device.PrebuildComputePipeline(shader, address);
     Require(!device.HasComputePipeline(shader), "a background pipeline was built without enough host memory to leave the configured reserve");
-    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Unavailable, "the refused background pipeline was queued again instead of falling back to first use");
+    Require(device.ComputePipelineAhead(shader) == AgcDriver::VulkanDevice::PipelineAhead::Start, "a background pipeline refused for host memory was marked failed instead of being handed out for a build ahead again");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");

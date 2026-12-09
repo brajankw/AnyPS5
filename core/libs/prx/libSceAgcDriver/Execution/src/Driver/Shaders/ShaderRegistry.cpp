@@ -2497,6 +2497,12 @@ public:
         return liveWorkers.load(std::memory_order_acquire);
     }
 
+    static bool DeferCurrent() {
+        if (worker == nullptr || worker != ExistingPrebuild()) return false;
+        deferred = true;
+        return true;
+    }
+
     static std::optional<std::size_t> Pending() {
         std::size_t pending = 0;
         for (auto* pool : {Existing(), ExistingPrebuild()}) {
@@ -2661,6 +2667,7 @@ public:
 private:
     static constexpr std::size_t StackBytes = 64u << 20u;
     static constexpr unsigned ForegroundBeforeBackground = 8;
+    static constexpr std::chrono::milliseconds DeferDelay{500};
 
     void moveToFront(const PreparedShaders& prepared) {
         const auto found = std::ranges::find_if(tasks, [&](const auto& task) { return task.prepared == &prepared; });
@@ -2733,17 +2740,28 @@ private:
         Libc::SetHostMxcsr();
         auto& pool = *static_cast<RegistrationPreparePool*>(argument);
         PerformanceTrace::BindThread("shader prepare", TraceThread::DefaultCapacity / 8);
+        worker = &pool;
         for (;;) {
             Task task;
             {
                 std::unique_lock lock(pool.mutex);
                 auto next = pool.tasks.end();
                 bool fromBackground = false;
-                pool.ready.wait(lock, [&] {
-                    next = std::ranges::find_if(pool.tasks, [&](const Task& queued) { return !queued.budgeted || pool.budgetedRunning < pool.budgetedLimit; });
+                for (;;) {
+                    const auto now = std::chrono::steady_clock::now();
+                    auto wake = std::chrono::steady_clock::time_point::max();
+                    next = std::ranges::find_if(pool.tasks, [&](const Task& queued) {
+                        if (queued.notBefore > now) {
+                            wake = std::min(wake, queued.notBefore);
+                            return false;
+                        }
+                        return !queued.budgeted || pool.budgetedRunning < pool.budgetedLimit;
+                    });
                     fromBackground = !pool.background.empty() && (next == pool.tasks.end() || pool.foregroundRun >= ForegroundBeforeBackground);
-                    return fromBackground || next != pool.tasks.end() || (pool.closed && pool.tasks.empty());
-                });
+                    if (fromBackground || next != pool.tasks.end() || (pool.closed && pool.tasks.empty())) break;
+                    if (wake == std::chrono::steady_clock::time_point::max()) pool.ready.wait(lock);
+                    else pool.ready.wait_until(lock, wake);
+                }
                 if (fromBackground) {
                     task = std::move(pool.background.front());
                     pool.background.pop_front();
@@ -2763,19 +2781,27 @@ private:
             const auto sequence = task.sequence;
             const bool budgeted = task.budgeted;
             const auto* const prepared = task.prepared;
+            deferred = false;
             task.function();
-            task = {};
+            const bool again = std::exchange(deferred, false);
+            if (!again) task = {};
             bool drained = false;
             {
                 std::lock_guard lock(pool.mutex);
                 --pool.running;
                 if (budgeted) --pool.budgetedRunning;
-                pool.unfinished.erase(sequence);
-                pool.disown(prepared, sequence);
-                drained = pool.tasks.empty() && pool.background.empty() && pool.running == 0;
+                if (again && !pool.closed) {
+                    task.notBefore = std::chrono::steady_clock::now() + DeferDelay;
+                    if (task.program != 0) pool.waitingPrograms.fetch_add(1, std::memory_order_relaxed);
+                    pool.tasks.push_back(std::move(task));
+                } else {
+                    pool.unfinished.erase(sequence);
+                    pool.disown(prepared, sequence);
+                    drained = pool.tasks.empty() && pool.background.empty() && pool.running == 0;
+                }
                 pool.idle.notify_all();
             }
-            if (budgeted) pool.ready.notify_all();
+            if (budgeted || again) pool.ready.notify_all();
 #ifdef __GLIBC__
             if (drained) trimFreedMemory();
 #endif
@@ -2789,8 +2815,11 @@ private:
         std::uint64_t sequence = 0;
         bool budgeted = false;
         std::uint64_t program = 0;
+        std::chrono::steady_clock::time_point notBefore;
     };
 
+    static inline thread_local RegistrationPreparePool* worker = nullptr;
+    static inline thread_local bool deferred = false;
     std::mutex mutex;
     std::condition_variable ready;
     std::condition_variable idle;
@@ -2922,6 +2951,10 @@ void SubmitComputePrebuild(std::function<void()> task) {
 bool TrySubmitComputePrebuild(std::function<void()> task) {
     auto* pool = RegistrationPreparePool::ExistingPrebuild();
     return pool != nullptr && pool->TrySubmit(task, true, 0);
+}
+
+bool DeferComputePrebuild() {
+    return RegistrationPreparePool::DeferCurrent();
 }
 
 bool SkippedDispatchPrebuildEnabled() {

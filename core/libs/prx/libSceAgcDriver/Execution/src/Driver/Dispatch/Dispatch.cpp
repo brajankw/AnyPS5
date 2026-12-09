@@ -113,10 +113,10 @@ bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::sh
         SubmitComputePrebuild([device, staged, address] {
             const auto started = std::chrono::steady_clock::now();
             try {
-                device->PrebuildComputePipeline(*staged, address);
+                const auto outcome = device->PrebuildComputePipeline(*staged, address);
                 const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
                 if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), ms);
-                else std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was not built after %.0f ms; its dispatches keep the array form\n", static_cast<unsigned long long>(address), ms);
+                else if (outcome != VulkanDevice::ComputePrebuildOutcome::Pending) std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form was not built after %.0f ms; its dispatches keep the array form\n", static_cast<unsigned long long>(address), ms);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[staged-form] 0x%llx: the window-select form could not be built (%s); its dispatches keep the array form\n", static_cast<unsigned long long>(address), error.what());
             }

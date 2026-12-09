@@ -185,7 +185,7 @@ public:
 
     static constexpr std::uint64_t BuildBytes = std::uint64_t{128} << 20u;
     static constexpr std::uint64_t HostBytesPerSpirvByte = 576;
-    static constexpr std::uint64_t ReportedSkips = 16;
+    static constexpr std::chrono::seconds RefusalReportEvery{30};
     static constexpr std::chrono::milliseconds RetryDrainTimeout{1000};
 
     static std::uint64_t EstimateHostBytes(std::uint64_t spirvBytes) { return BuildBytes + spirvBytes * HostBytesPerSpirvByte; }
@@ -194,23 +194,26 @@ public:
 
     class Background {
     public:
-        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}, bool wait = true) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
             std::unique_lock lock(memory.mutex);
             bool fits = false;
             const auto decided = [&] {
                 if (stop.stop_requested()) return true;
-                if (memory.retrying != 0) return false;
+                if (wait && memory.retrying != 0) return false;
                 const auto available = memory.headroom();
                 const auto job = memory.jobHeadroom ? memory.jobHeadroom() : std::nullopt;
                 const auto unlimited = std::numeric_limits<std::uint64_t>::max();
                 const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
-                const auto usable = std::min(host, job.value_or(unlimited));
-                const auto firstUse = std::max(memory.largest, bytes);
-                const auto needed = bytes + firstUse + memory.backgroundBytes + memory.foregroundBytes;
-                fits = (!available || *available >= memory.reserve) && needed <= usable;
+                usable = std::min(host, job.value_or(unlimited));
+                needed = 2 * bytes + memory.backgroundBytes + memory.foregroundBytes;
+                fits = memory.retrying == 0 && (!available || *available >= memory.reserve) && needed <= usable;
                 if (fits) return true;
-                if (memory.background != 0 || memory.foreground != 0) return false;
-                if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(firstUse >> 20u), static_cast<unsigned long long>(usable >> 20u));
+                if (wait && (memory.background != 0 || memory.foreground != 0)) return false;
+                const auto now = std::chrono::steady_clock::now();
+                if (++memory.skipped == 1 || now - memory.refusalReported >= RefusalReportEvery) {
+                    memory.refusalReported = now;
+                    std::fprintf(stderr, "[pipeline-compile] %llu background compiles refused for host memory so far; the latest needed about %llu MiB for itself and one like it at use, and %llu MiB were usable after reserve and job limits\n", static_cast<unsigned long long>(memory.skipped), static_cast<unsigned long long>(needed >> 20u), static_cast<unsigned long long>(usable >> 20u));
+                }
                 return true;
             };
             if (!decided()) {
@@ -223,7 +226,6 @@ public:
             }
             if (!fits || stop.stop_requested()) return;
             admitted = true;
-            memory.largest = std::max(memory.largest, bytes);
             ++memory.background;
             memory.backgroundBytes += bytes;
             current = this;
@@ -239,6 +241,8 @@ public:
         Background& operator=(const Background&) = delete;
 
         bool Admitted() const { return admitted; }
+        std::uint64_t Needed() const { return needed; }
+        std::uint64_t Usable() const { return usable; }
 
     private:
         friend class CompileMemory;
@@ -247,6 +251,8 @@ public:
         std::uint64_t bytes;
         Background* outer;
         bool admitted = false;
+        std::uint64_t needed = 0;
+        std::uint64_t usable = 0;
     };
 
     class Idle {
@@ -278,7 +284,6 @@ public:
             std::lock_guard lock(mutex);
             ++foreground;
             foregroundBytes += bytes;
-            largest = std::max(largest, foregroundBytes);
         }
         struct Leave {
             CompileMemory& memory;
@@ -355,7 +360,7 @@ private:
     std::uint64_t retrying = 0;
     std::uint64_t retries = 0;
     std::uint64_t skipped = 0;
-    std::uint64_t largest = 0;
+    std::chrono::steady_clock::time_point refusalReported;
 };
 
 std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);

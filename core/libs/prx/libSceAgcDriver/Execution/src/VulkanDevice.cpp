@@ -867,6 +867,8 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesFailed;
+    std::map<ComputePipelineKey, std::chrono::steady_clock::time_point> computePipelinesWaiting;
+    std::atomic<bool> computePrebuildsStopped{false};
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
     // The journal replay building this device's pipelines on its own threads; drained first at teardown.
@@ -1391,6 +1393,7 @@ struct VulkanDevice::State {
                 computePipelinesBuilding.clear();
                 computePipelinesQueued.clear();
                 computePipelinesFailed.clear();
+                computePipelinesWaiting.clear();
             }
             // Every ShaderResources (kept by the recorder or the resource cache) is gone now, so the
             // sets and samplers they borrowed can go.
@@ -3555,6 +3558,7 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
         if (!background || !key || key->identity.Empty()) return;
         std::lock_guard pipelines(state->computePipelinesMutex);
         state->computePipelinesQueued.erase(*key);
+        state->computePipelinesWaiting.erase(*key);
         if (failed) state->computePipelinesFailed.insert(*key);
     };
     try {
@@ -3584,14 +3588,40 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
         std::optional<CompileBudget::Hold> hold;
         std::optional<CompileMemory::Background> admission;
         if (background) {
+            if (state->computePrebuildsStopped.load(std::memory_order_acquire)) {
+                settle(false);
+                return ComputePrebuildOutcome::Pending;
+            }
             hold.emplace(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
-            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t));
+            admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), std::stop_token{}, false);
             if (const auto outcome = existing()) {
                 settle(false);
                 return *outcome;
             }
+            const auto now = std::chrono::steady_clock::now();
+            std::optional<std::chrono::steady_clock::time_point> since;
+            std::size_t waiting = 0;
+            bool deferred = false;
+            {
+                std::lock_guard pipelines(state->computePipelinesMutex);
+                const auto found = state->computePipelinesWaiting.find(*key);
+                if (!admission->Admitted() && state->computePipelinesQueued.contains(*key) && !state->computePrebuildsStopped.load(std::memory_order_acquire) && DriverDetail::DeferComputePrebuild()) {
+                    if (found != state->computePipelinesWaiting.end()) return ComputePrebuildOutcome::Pending;
+                    state->computePipelinesWaiting.emplace(*key, now);
+                    deferred = true;
+                } else if (found != state->computePipelinesWaiting.end()) {
+                    since = found->second;
+                    state->computePipelinesWaiting.erase(found);
+                }
+                waiting = state->computePipelinesWaiting.size();
+            }
+            if (deferred) {
+                std::fprintf(stderr, "[pipeline-compile] a background compute build of %zu SPIR-V words waits for host memory: it needs about %llu MiB and %llu MiB are usable; its dispatches are skipped until it is built (%zu builds waiting)\n", shader.spirv.size(), static_cast<unsigned long long>(admission->Needed() >> 20u), static_cast<unsigned long long>(admission->Usable() >> 20u), waiting);
+                return ComputePrebuildOutcome::Pending;
+            }
+            if (since) std::fprintf(stderr, "[pipeline-compile] a background compute build of %zu SPIR-V words %s after waiting %.1f s for host memory (%zu builds waiting)\n", shader.spirv.size(), admission->Admitted() ? "starts" : "gives up", std::chrono::duration<double>(now - *since).count(), waiting);
             if (!admission->Admitted()) {
-                settle(true);
+                settle(false);
                 return ComputePrebuildOutcome::Pending;
             }
         }
@@ -3668,6 +3698,7 @@ void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
     state->journalReplayPending.store(false, std::memory_order_release);
+    state->computePrebuildsStopped.store(true, std::memory_order_release);
     if (state->journalReplay != nullptr) {
         state->journalReplay->Cancel();
         state->journalReplay->Wait();

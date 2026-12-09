@@ -352,6 +352,7 @@ bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
 bool TrySubmitComputePrebuild(std::function<void()> task);
+bool DeferComputePrebuild();
 bool SkippedDispatchPrebuildEnabled();
 void StartSkippedDispatchPrebuilds();
 [[noreturn]] void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);

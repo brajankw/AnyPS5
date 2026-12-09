@@ -171,48 +171,25 @@ void CheckGiantsByFreeMemory() {
     Require(builds.skipped == 0, "a giant was skipped while others were running");
 }
 
-void CheckLargestSeenIsKeptForUse() {
+void CheckLargestSeenDoesNotRaiseTheBar() {
     const auto giant = CompileMemory::EstimateHostBytes(Giant);
     const auto small = CompileMemory::EstimateHostBytes(MiB);
     const auto reserve = 10 * GiB;
     {
-        CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + giant + small - 1}; }, 1ms, reserve);
-        static_cast<void>(memory.Compile(Giant, "test", [] { return VK_SUCCESS; }));
+        CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + 2 * small - 1}; }, 1ms, reserve);
         const CompileMemory::Background admission(memory, MiB);
-        Require(!admission.Admitted(), "a small build ahead started with no room left for a giant like the one built at use before it");
+        Require(!admission.Admitted(), "a small build ahead started without room for itself and one like it at use");
     }
-    CompileMemory memory([&] { return std::optional<std::uint64_t>{reserve + giant + small}; }, 1ms, reserve);
+    std::atomic<std::uint64_t> free{reserve + 2 * giant};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{free.load()}; }, 1ms, reserve);
     static_cast<void>(memory.Compile(Giant, "test", [] { return VK_SUCCESS; }));
+    {
+        const CompileMemory::Background admission(memory, Giant);
+        Require(admission.Admitted(), "a giant build ahead was held with room for itself and one like it at use");
+    }
+    free = reserve + 2 * small;
     const CompileMemory::Background admission(memory, MiB);
-    Require(admission.Admitted(), "a small build ahead was held although it left room for the largest build at use and the reserve");
-}
-
-void CheckConcurrentUseIsKeptForUse() {
-    const auto cost = CompileMemory::EstimateHostBytes(MiB);
-    const auto reserve = 10 * GiB;
-    const auto run = [&](std::uint64_t free) {
-        CompileMemory memory([free] { return std::optional<std::uint64_t>{free}; }, 1ms, reserve);
-        std::atomic<int> running{0};
-        std::atomic<bool> release{false};
-        std::vector<std::thread> compiles;
-        for (int index = 0; index < 2; ++index) {
-            compiles.emplace_back([&] {
-                static_cast<void>(memory.Compile(MiB, "test", [&] {
-                    ++running;
-                    while (!release) std::this_thread::sleep_for(1ms);
-                    return VK_SUCCESS;
-                }));
-            });
-        }
-        const bool concurrent = Eventually([&] { return running == 2; });
-        release = true;
-        for (auto& compile : compiles) compile.join();
-        Require(concurrent, "two compiles at use never ran at once");
-        const CompileMemory::Background admission(memory, MiB);
-        return admission.Admitted();
-    };
-    Require(!run(reserve + 3 * cost - 1), "a build ahead started with no room left for two compiles at use like the two that ran at once before it");
-    Require(run(reserve + 3 * cost), "a build ahead was held although it left room for the two compiles at use seen at once and the reserve");
+    Require(admission.Admitted(), "a giant built at use and ahead earlier raised the room a small build ahead needs above itself and one like it at use");
 }
 
 std::uint64_t MostHeldAtOnce(CompileBudget& budget, const std::vector<std::uint64_t>& sizes) {
@@ -475,6 +452,47 @@ void CheckBackgroundThatNeverFitsIsSkipped() {
     Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile that leaves no room for one like it at use with nothing in flight was not skipped");
 }
 
+void CheckRefusalWithoutWaitLeavesTheSlot() {
+    std::atomic<std::uint64_t> headroom{2 * ModuleCost};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
+    CompileBudget budget(std::nullopt, 1);
+    {
+        const CompileBudget::Hold hold(budget, Giant);
+        const CompileMemory::Background big(memory, Giant, {}, false);
+        Require(!big.Admitted() && memory.BackgroundWaiting() == 0, "a giant build that does not fit and asked not to wait was admitted or waited");
+        Require(big.Needed() == 2 * CompileMemory::EstimateHostBytes(Giant) && big.Usable() == 2 * ModuleCost, "a refused build reported " + std::to_string(big.Needed() / MiB) + " MiB needed and " + std::to_string(big.Usable() / MiB) + " MiB usable");
+    }
+    {
+        const CompileBudget::Hold hold(budget, Module);
+        const CompileMemory::Background small(memory, Module, {}, false);
+        Require(hold.Admitted() && small.Admitted(), "a small build that fits did not start after a giant was refused for memory");
+    }
+    std::atomic<bool> foregroundRunning{false};
+    std::atomic<bool> releaseForeground{false};
+    std::thread foreground([&] {
+        static_cast<void>(memory.Compile(Module, "test", [&] {
+            foregroundRunning = true;
+            while (!releaseForeground) std::this_thread::sleep_for(1ms);
+            return VK_SUCCESS;
+        }));
+    });
+    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
+    const auto start = std::chrono::steady_clock::now();
+    bool besideAdmitted = true;
+    {
+        const CompileMemory::Background beside(memory, Module, {}, false);
+        besideAdmitted = beside.Admitted();
+    }
+    const auto waited = std::chrono::steady_clock::now() - start;
+    releaseForeground = true;
+    foreground.join();
+    Require(!besideAdmitted && waited < 1s, "a build that asked not to wait was admitted or waited for the compile at use to end");
+    headroom = 2 * CompileMemory::EstimateHostBytes(Giant);
+    const CompileBudget::Hold hold(budget, Giant);
+    const CompileMemory::Background big(memory, Giant, {}, false);
+    Require(big.Admitted(), "a giant build refused for memory was not admitted once headroom returned");
+}
+
 void CheckRefusedBuildDoesNotRaiseTheEstimate() {
     auto headroom = 3 * ModuleCost;
     CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom}; }, 1ms, ModuleCost);
@@ -493,7 +511,7 @@ void CheckRefusedBuildDoesNotRaiseTheEstimate() {
     }
     headroom = 3 * ModuleCost;
     const CompileMemory::Background small(memory, Module);
-    Require(!small.Admitted(), "a successful large admission did not raise the estimate for first use");
+    Require(small.Admitted(), "a successful large admission raised the estimate for a later small build");
 }
 
 void CheckBackgroundLeavesTheReserve() {
@@ -799,8 +817,8 @@ int main() {
         CheckGiantsLeaveRoomForOneAtUse();
         CheckFirstBuildKeepsTheReserve();
         CheckGiantsByFreeMemory();
-        CheckLargestSeenIsKeptForUse();
-        CheckConcurrentUseIsKeptForUse();
+        CheckLargestSeenDoesNotRaiseTheBar();
+        CheckRefusalWithoutWaitLeavesTheSlot();
         CheckBuildCountLimit();
         CheckHoldsStartInOrder();
         CheckIdleGivesBackTheSlot();
