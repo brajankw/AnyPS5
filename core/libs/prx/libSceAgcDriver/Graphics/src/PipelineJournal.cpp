@@ -1456,6 +1456,7 @@ std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, s
 
 struct ReplayCounters {
     std::atomic<std::uint64_t> graphics{0}, compute{0}, present{0}, skipped{0}, memoryRefused{0}, rejected{0}, failed{0};
+    std::array<std::atomic<std::uint64_t>, 8> rejectedBy{};
     std::atomic<std::uint64_t> held{0}, heldPeak{0};
     std::atomic<std::uint64_t> total{0}, done{0};
     std::atomic<std::uint32_t> threads{0}, running{0};
@@ -1465,6 +1466,14 @@ struct ReplayCounters {
 ReplayCounters& replayCounters() {
     static ReplayCounters counters;
     return counters;
+}
+
+enum class Rejection : std::size_t { MissingModule, UnreadableModule, HeapNotServed, LayoutsDiffer };
+
+void reject(bool compute, Rejection reason) {
+    auto& counters = replayCounters();
+    counters.rejected.fetch_add(1, std::memory_order_relaxed);
+    counters.rejectedBy[(compute ? 4u : 0u) + static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 }
 
 // Builds the journal's pipelines for one device on a pool: the first thread loads the file, every
@@ -1608,13 +1617,13 @@ private:
         if (entry.kind == ComputeRecord) {
             const auto module = loaded.modules.find(entry.compute);
             if (module == loaded.modules.end() || module->second.stage != ShaderRecompiler::ShaderStage::Compute || !hooks.compute) {
-                counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                reject(true, Rejection::MissingModule);
                 return;
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
             if (result == nullptr || !servesHeap(*result)) {
-                counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                reject(true, result == nullptr ? Rejection::UnreadableModule : Rejection::HeapNotServed);
                 return;
             }
             switch (hooks.compute(*result, entry.pushConstants, stop.get_token())) {
@@ -1635,14 +1644,14 @@ private:
         for (const auto& stage : entry.graphics.stages) {
             const auto module = loaded.modules.find(stage.identity);
             if (module == loaded.modules.end() || module->second.stage != stage.stage) {
-                counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                reject(false, Rejection::MissingModule);
                 return;
             }
             modules.push_back(&*module);
             bytes += module->second.moduleBytes;
         }
         if (modules.empty() || context.descriptorCache == nullptr) {
-            counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            reject(false, Rejection::MissingModule);
             return;
         }
         const auto store = PipelineStoreTotals();
@@ -1656,7 +1665,7 @@ private:
         for (std::size_t index = 0; index < modules.size(); ++index) {
             auto result = readModule(modules[index]->first, modules[index]->second);
             if (result == nullptr || !servesHeap(*result)) {
-                counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                reject(false, result == nullptr ? Rejection::UnreadableModule : Rejection::HeapNotServed);
                 return;
             }
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
@@ -1664,7 +1673,7 @@ private:
         }
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
-            counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            reject(false, Rejection::LayoutsDiffer);
             return;
         }
         std::uint64_t spirvBytes = 0;
@@ -1994,6 +2003,12 @@ void ReportPipelineJournal() {
                                          static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                          static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
+    if (totals.replayRejected == 0) return;
+    const auto& by = replayCounters().rejectedBy;
+    const auto count = [&](bool compute, Rejection reason) { return static_cast<unsigned long long>(by[(compute ? 4u : 0u) + static_cast<std::size_t>(reason)].load(std::memory_order_relaxed)); };
+    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] replay rejected: compute %llu missing module, %llu unreadable module, %llu bindless heap not served; graphics %llu missing module, %llu unreadable module, %llu bindless heap not served, %llu set layouts differ\n",
+                                         count(true, Rejection::MissingModule), count(true, Rejection::UnreadableModule), count(true, Rejection::HeapNotServed),
+                                         count(false, Rejection::MissingModule), count(false, Rejection::UnreadableModule), count(false, Rejection::HeapNotServed), count(false, Rejection::LayoutsDiffer));
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
