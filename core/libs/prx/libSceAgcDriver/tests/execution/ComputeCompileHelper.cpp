@@ -1,0 +1,94 @@
+#include "VulkanTestDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "Recompiler.hpp"
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+alignas(256) std::array<std::uint32_t, 10> WriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e0002ffu, 0x11223344u, 0x7e020203u, 0x7e040204u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
+alignas(256) std::array<std::uint32_t, 4> Output{};
+alignas(256) std::array<std::uint32_t, 4> OutputDescriptor{};
+
+std::uint32_t Low(const void* pointer) {
+    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(pointer));
+}
+
+std::uint32_t High(const void* pointer) {
+    return static_cast<std::uint32_t>(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer)) >> 32u);
+}
+
+}
+
+int main() {
+    try {
+        auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
+        WriterCode[4] = salt;
+        Output = {};
+        OutputDescriptor = {Low(Output.data()), High(Output.data()) & 0xffffu, sizeof(Output), 0x31016facu};
+        const std::array<std::uint32_t, 5> userData{Low(OutputDescriptor.data()), High(OutputDescriptor.data()), salt, 0x55667788u, 0x99aabbccu};
+        const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{
+            {reinterpret_cast<std::uint64_t>(WriterCode.data()), std::as_bytes(std::span(WriterCode))},
+            {reinterpret_cast<std::uint64_t>(OutputDescriptor.data()), std::as_bytes(std::span(OutputDescriptor))},
+        }};
+        ShaderRecompiler::RecompileRequest request{};
+        request.shader = {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uint64_t>(WriterCode.data()), WriterCode, 0, {}};
+        request.context.waveSize = 32;
+        request.context.userDataBaseRegister = 0;
+        request.context.userData = userData;
+        request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{1u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+        request.context.memory = memory;
+        request.target = device->ComputeTarget(32);
+        request.layout = {0, 0, 0, 128};
+        request.useCache = false;
+        const auto compiled = ShaderRecompiler::Recompile(request);
+        const std::array<AgcDriver::Graphics::GuestMemorySnapshot, 2> snapshots{{
+            {memory[0].guestAddress, memory[0].bytes},
+            {memory[1].guestAddress, memory[1].bytes},
+        }};
+        device->Dispatch(compiled, 1u, 1u, 1u, snapshots, request.shader.codeAddress);
+        device->WaitIdle();
+        Require(Output[0] == salt && Output[1] == 0x55667788u && Output[2] == 0x99aabbccu, "compute dispatch output did not match expected values");
+        const char* helperEnv = std::getenv("APS5_COMPUTE_COMPILE_HELPER");
+        const std::string_view helperValue = helperEnv != nullptr ? std::string_view(helperEnv) : std::string_view{};
+        const bool helperDisabled = helperValue == "0" || helperValue == "off" || helperValue == "none";
+        const auto helperCount = device->ComputePipelinesCompiledByHelper();
+        if (helperDisabled) {
+            Require(helperCount == 0u, "APS5_COMPUTE_COMPILE_HELPER was disabled but a pipeline was compiled by the helper");
+        } else {
+            Require(helperCount >= 1u, "compute compile helper was configured or auto-discovered but no pipeline was compiled by the helper");
+        }
+        AgcDriver::VulkanDevice compiler(AgcDriver::VulkanDevice::CompileOnly{});
+        const auto capture = compiler.DescribeComputePipeline(compiled, true);
+        const auto first = compiler.ReplayComputePipeline(capture, {}, false, true, true);
+        Require(first.cache.size() >= 32u, "replay did not export a pipeline cache");
+        const auto wrapped = AgcDriver::Graphics::PipelineCache::WrapFilePayload(first.cache);
+        const auto unwrapped = AgcDriver::Graphics::PipelineCache::UnwrapFilePayload(wrapped);
+        Require(unwrapped.size() == first.cache.size() && std::equal(unwrapped.begin(), unwrapped.end(), first.cache.begin()), "APVP wrap/unwrap altered the pipeline cache payload");
+        const std::array<std::span<const std::byte>, 2> inputs{first.cache, unwrapped};
+        const auto merged = compiler.MergePipelineCaches(inputs);
+        Require(merged.size() >= 32u, "MergePipelineCaches returned an empty cache");
+        const auto second = compiler.ReplayComputePipeline(capture, merged, false, false, true);
+        Require(second.initialCacheBytes == merged.size(), "replay did not import the merged pipeline cache");
+        std::cout << "compute compile helper test passed (helper builds: " << helperCount << ", merged cache bytes: " << merged.size() << ")\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "compute compile helper test: " << error.what() << '\n';
+        return 1;
+    }
+}
