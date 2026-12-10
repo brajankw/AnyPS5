@@ -265,7 +265,7 @@ void PrepareFields(SpirvValueEmitContext& context, const IrValue& handle) {
         word1 |= memory.gpuDescriptor || state.registrationModules || runtimeBufferStride(state, memory.resource);
         word3 |= runtimeWord3;
         bounds |= runtimeWord3 && memory.kind == ResourceKind::Buffer;
-        misalignment |= !memory.gpuDescriptor && memory.kind != ResourceKind::ScalarBuffer && runtimeBufferAlignment(state, memory.resource);
+        misalignment |= !memory.gpuDescriptor && runtimeBufferAlignment(state, memory.resource);
     }
     if (!direct && !word1 && !word3) return;
     const auto* existing = cachedFields(context, &handle);
@@ -381,17 +381,18 @@ MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue&
     access.byteOffset = state.memoryByteOffsets.at(element);
     access.memoryAccess = memory.coherent ? spv::MemoryAccessVolatileMask : 0u;
     {
-        const auto* descriptor = instruction.Argument(0u)->Resolve();
-        std::array<const IrValue*, 4> key{};
-        for (std::size_t index = 0; index < key.size(); ++index) key[index] = descriptor->Argument(index)->Resolve();
+        const bool inHelper = state.module.InHelperFunction();
+        const bool topLevel = !inHelper && state.nestedRegionDepth == 0u && state.currentBlock != nullptr;
         const auto found = std::find_if(state.bufferLengths.begin(), state.bufferLengths.end(), [&](const auto& entry) {
-            return entry.descriptor == key && entry.variable == variable && entry.element == element && entry.label == state.currentLabel;
+            if (entry.variable != variable || entry.element != element || entry.inHelper != inHelper) return false;
+            if (entry.label == state.currentLabel) return true;
+            return !inHelper && entry.topLevel && state.currentBlock != nullptr && faultBlockDominates(state, entry.block, state.currentBlock);
         });
         if (found != state.bufferLengths.end()) access.length = found->length;
         else {
             access.length = state.module.AllocateId();
             state.module.AddFunction(spv::OpArrayLength, TypeU32(state), access.length, access.objectPointer, 0u);
-            state.bufferLengths.push_back({key, variable, element, state.currentLabel, access.length});
+            state.bufferLengths.push_back({variable, element, state.currentBlock, state.currentLabel, topLevel, inHelper, access.length});
         }
     }
     return access;
@@ -1238,6 +1239,7 @@ void PrepareRuntimeBufferFields(SpirvValueEmitContext& context, const IrValue& h
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
     state.faultChecks.clear();
     state.faultDominators.clear();
+    state.bufferLengths.clear();
     state.checkedSrtGuards.clear();
     state.pendingSrtGuardFlag = 0u;
     state.pendingSrtGuardHalf = 0u;
@@ -1374,26 +1376,50 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
     if (std::ranges::find(state.supportedCapabilities, spv::CapabilityInt64) == state.supportedCapabilities.end()) context.Fail(instruction, "scalar buffer bounds require shaderInt64");
     state.module.EmitCapability(spv::CapabilityInt64);
     const auto resource = descriptor(context, instruction, 0u);
+    const auto* handle = instruction.Argument(0)->Resolve();
+    const auto* cached = cachedFields(context, handle);
     const auto u64 = TypeScalarU64(state);
-    const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    const auto u32 = TypeU32(state);
+    const bool direct = !context.Memory(instruction).gpuDescriptor;
+    const bool runtimeAlignment = direct && runtimeBufferAlignment(state, context.Memory(instruction).resource);
+    const bool haveLimit = cached != nullptr && cached->scalarLimit != 0u && cached->scalarStride == resource.stride;
+    const bool haveWhole = runtimeAlignment && haveLimit && cached->scalarWhole != 0u;
+    std::uint32_t size = 0u;
+    if (!haveLimit || (runtimeAlignment && !haveWhole)) {
+        size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    }
+    const auto limit = haveLimit ? cached->scalarLimit : [&] {
+        const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
+        const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
+        return Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
+    }();
+    std::uint32_t whole = 0u;
+    if (direct) {
+        if (haveWhole) {
+            whole = cached->scalarWhole;
+        } else {
+            const auto first = PipelineSpecialization::BufferBase + context.Memory(instruction).resource * PipelineSpecialization::BufferWords;
+            const auto misalignment = runtimeAlignment ? descriptorMisalignment(context, instruction) : state.module.SpecializationConstant(TypeU32(state), first + 3u, 0u);
+            const auto tail = runtimeAlignment ? Select(state, u32, resource.valid, EmitAndConstant(state, Unary(state, spv::OpUConvert, u32, size), 3u), ConstantU32(state, 0u)) : state.module.SpecializationConstant(TypeU32(state), first + 2u, 0u);
+            whole = both(state, equal(state, misalignment, ConstantU32(state, 0u)), equal(state, tail, ConstantU32(state, 0u)));
+        }
+    }
+    if (!state.module.InHelperFunction() && state.nestedRegionDepth == 0u && state.currentBlock != nullptr && (!haveLimit || (runtimeAlignment && !haveWhole))) {
+        auto fields = cached != nullptr ? *cached : RuntimeBufferFields{};
+        fields.scalarStride = resource.stride;
+        fields.scalarLimit = limit;
+        if (runtimeAlignment) fields.scalarWhole = whole;
+        fieldCache(context)[descriptorKey(context, *handle)].emplace_back(state.currentBlock, fields);
+    }
     const auto address = EmitAddU32(state, context.Arg(instruction, 1u), ConstantU32(state, context.Memory(instruction).offset));
     const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, context.Arg(instruction, 1u));
     const auto byte = EmitAndConstant(state, address, ~3u);
-    const auto offset = Unary(state, spv::OpUConvert, u64, byte);
-    const auto u32 = TypeU32(state);
-    const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
-    const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
-    const auto limit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
     const auto word = Binary(state, spv::OpShiftRightLogical, u32, byte, ConstantU32(state, 2u));
     const auto inBounds = both(state, noCarry, both(state, resource.valid, Binary(state, spv::OpULessThan, TypeBool(state), word, limit)));
-    if (!context.Memory(instruction).gpuDescriptor) {
-        const auto first = PipelineSpecialization::BufferBase + context.Memory(instruction).resource * PipelineSpecialization::BufferWords;
-        const bool runtimeAlignment = runtimeBufferAlignment(state, context.Memory(instruction).resource);
-        const auto misalignment = runtimeAlignment ? descriptorMisalignment(context, instruction) : state.module.SpecializationConstant(TypeU32(state), first + 3u, 0u);
-        const auto tail = runtimeAlignment ? Select(state, u32, resource.valid, EmitAndConstant(state, Unary(state, spv::OpUConvert, u32, size), 3u), ConstantU32(state, 0u)) : state.module.SpecializationConstant(TypeU32(state), first + 2u, 0u);
-        const auto whole = both(state, equal(state, misalignment, ConstantU32(state, 0u)), equal(state, tail, ConstantU32(state, 0u)));
+    if (direct) {
         return readBuffer(context, instruction, byte, 32u, inBounds, Select(state, TypeBool(state), whole, noCarry, inBounds));
     }
+    const auto offset = Unary(state, spv::OpUConvert, u64, byte);
     return EmitValueOrZeroIfCondition(state, inBounds, [&] { return readBuffer(context, instruction, AddBdaAddress(context, instruction, resource.base, offset, false), 32u); });
 }
 

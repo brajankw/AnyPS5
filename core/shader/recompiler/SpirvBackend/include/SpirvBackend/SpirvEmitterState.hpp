@@ -183,10 +183,12 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
     struct BufferLengthCacheEntry {
-        std::array<const IrValue*, 4> descriptor{};
         std::uint32_t variable = 0;
         std::uint32_t element = 0;
+        const IrBlock* block = nullptr;
         std::uint32_t label = 0;
+        bool topLevel = false;
+        bool inHelper = false;
         std::uint32_t length = 0;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
@@ -430,6 +432,9 @@ struct RuntimeBufferFields {
     std::uint32_t modeBelowTwo = 0;
     std::uint32_t modeTwo = 0;
     std::uint32_t formatPresent = 0;
+    std::uint32_t scalarStride = 0;
+    std::uint32_t scalarLimit = 0;
+    std::uint32_t scalarWhole = 0;
 };
 
 struct SpirvValueEmitContext {

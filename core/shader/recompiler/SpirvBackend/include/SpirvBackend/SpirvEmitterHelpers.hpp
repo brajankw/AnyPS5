@@ -197,6 +197,14 @@ std::uint32_t EmitGlsl(SpirvEmitterState& state, TArguments... arguments) {
     return EmitNative<spv::OpExtInst, TValueType>(state, GlslStd450(state), TOpcode, arguments...);
 }
 
+struct NestedRegion {
+    explicit NestedRegion(SpirvEmitterState& state) : state(state) { ++state.nestedRegionDepth; }
+    ~NestedRegion() { --state.nestedRegionDepth; }
+    NestedRegion(const NestedRegion&) = delete;
+    NestedRegion& operator=(const NestedRegion&) = delete;
+    SpirvEmitterState& state;
+};
+
 template<typename TFunction>
 void EmitIfCondition(SpirvEmitterState& state, std::uint32_t condition, TFunction&& function) {
     const auto thenLabel = state.module.AllocateId();
@@ -204,7 +212,10 @@ void EmitIfCondition(SpirvEmitterState& state, std::uint32_t condition, TFunctio
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, mergeLabel);
     EmitLabel(state, thenLabel);
-    function();
+    {
+        const NestedRegion nested(state);
+        function();
+    }
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
 }
@@ -217,7 +228,11 @@ std::uint32_t EmitValueOrDefaultIfCondition(SpirvEmitterState& state, std::uint3
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, mergeLabel);
     EmitLabel(state, thenLabel);
-    const auto thenValue = function();
+    std::uint32_t thenValue = 0u;
+    {
+        const NestedRegion nested(state);
+        thenValue = function();
+    }
     const auto thenEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
@@ -239,11 +254,19 @@ std::uint32_t EmitValueIfElse(SpirvEmitterState& state, std::uint32_t condition,
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, elseLabel);
     EmitLabel(state, thenLabel);
-    const auto thenValue = thenFunction();
+    std::uint32_t thenValue = 0u;
+    {
+        const NestedRegion nested(state);
+        thenValue = thenFunction();
+    }
     const auto thenEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, elseLabel);
-    const auto elseValue = elseFunction();
+    std::uint32_t elseValue = 0u;
+    {
+        const NestedRegion nested(state);
+        elseValue = elseFunction();
+    }
     const auto elseEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
@@ -288,7 +311,11 @@ std::uint32_t AtomicUpdateTyped(SpirvEmitterState& state, std::uint32_t pointer,
     state.module.AddFunction(spv::OpBranch, header);
     EmitLabel(state, header);
     state.module.AddFunction(spv::OpPhi, type, observed, initial, preheader, exchanged, cont);
-    const auto next = function(observed);
+    std::uint32_t next = 0u;
+    {
+        const NestedRegion nested(state);
+        next = function(observed);
+    }
     state.module.AddFunction(spv::OpAtomicCompareExchange, type, exchanged, pointer, ConstantU32(state, scope), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, spv::MemorySemanticsMaskNone), next, observed);
     const auto success = state.module.AllocateId();
     state.module.AddFunction(spv::OpIEqual, TypeBool(state), success, exchanged, observed);
@@ -354,7 +381,11 @@ std::uint32_t LockedDeviceUpdate(SpirvEmitterState& state, std::uint32_t lock, s
     state.module.AddFunction(spv::OpBranchConditional, acquired, critical, attemptMerge);
     EmitLabel(state, critical);
     fence();
-    const auto old = update();
+    std::uint32_t old = 0u;
+    {
+        const NestedRegion nested(state);
+        old = update();
+    }
     fence();
     const auto released = state.module.AllocateId();
     state.module.AddFunction(spv::OpAtomicExchange, TypeU32(state), released, lock, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), ConstantU32(state, 0u));
