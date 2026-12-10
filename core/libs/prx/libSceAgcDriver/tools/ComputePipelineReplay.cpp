@@ -329,7 +329,7 @@ int main(int argc, char** argv) {
             if (tempError) throw std::runtime_error("cannot locate temporary directory");
             const auto stamp = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
             std::vector<std::filesystem::path> tempCaches(pendingCaptures.size());
-            std::vector<bool> succeeded(pendingCaptures.size(), false);
+            std::vector<std::uint8_t> succeeded(pendingCaptures.size(), 0u);
             std::atomic<std::size_t> nextIndex{0u};
             std::atomic<std::size_t> finishedCount{0u};
             std::atomic<std::size_t> failedCount{0u};
