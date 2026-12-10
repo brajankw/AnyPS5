@@ -4239,10 +4239,21 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
             std::optional<std::chrono::steady_clock::time_point> since;
             std::size_t waiting = 0;
             bool deferred = false;
+            bool room = true;
             {
                 std::lock_guard pipelines(state->computePipelinesMutex);
                 const auto found = state->computePipelinesWaiting.find(*key);
-                if (!admission->Admitted() && state->computePipelinesQueued.contains(*key) && !state->computePrebuildsStopped.load(std::memory_order_acquire) && DriverDetail::DeferComputePrebuild()) {
+                static const std::size_t mostWaiting = [] {
+                    const char* text = std::getenv("APS5_MAX_WAITING_COMPUTE_BUILDS");
+                    std::size_t value = 16u;
+                    if (text != nullptr && *text != '\0') {
+                        const auto end = text + std::strlen(text);
+                        if (const auto parsed = std::from_chars(text, end, value); parsed.ec != std::errc{} || parsed.ptr != end) value = 16u;
+                    }
+                    return value;
+                }();
+                room = found != state->computePipelinesWaiting.end() || state->computePipelinesWaiting.size() < mostWaiting;
+                if (!admission->Admitted() && room && state->computePipelinesQueued.contains(*key) && !state->computePrebuildsStopped.load(std::memory_order_acquire) && DriverDetail::DeferComputePrebuild()) {
                     if (found != state->computePipelinesWaiting.end()) return ComputePrebuildOutcome::Pending;
                     state->computePipelinesWaiting.emplace(*key, now);
                     deferred = true;
@@ -4256,6 +4267,10 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
                 if (DriverDetail::AsyncDrawCompile() && state->persistPipelines && Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
                 std::fprintf(stderr, "[pipeline-compile] a background compute build of %zu SPIR-V words waits for host memory: it needs about %llu MiB for itself%s and the compiles in flight, and %llu MiB are usable; %s (%zu builds waiting)\n", shader.spirv.size(), static_cast<unsigned long long>(admission->Needed() >> 20u), roomAtUse ? ", one like it at use" : "", static_cast<unsigned long long>(admission->Usable() >> 20u), DriverDetail::AsyncDrawCompile() ? "its dispatches are skipped until it is built" : "a dispatch that needs it first builds it itself at use, which the host memory check does not hold back", waiting);
                 return ComputePrebuildOutcome::Pending;
+            }
+            if (!admission->Admitted() && !room) {
+                static std::atomic<std::uint64_t> givenUp{0};
+                if (const auto count = givenUp.fetch_add(1, std::memory_order_relaxed) + 1; count == 1 || count % 100 == 0) std::fprintf(stderr, "[pipeline-compile] a background compute build of %zu SPIR-V words is given up instead of waiting for host memory, because %zu builds already wait (APS5_MAX_WAITING_COMPUTE_BUILDS); a dispatch that needs it builds it at use (%llu given up so far)\n", shader.spirv.size(), waiting, static_cast<unsigned long long>(count));
             }
             if (since) std::fprintf(stderr, "[pipeline-compile] a background compute build of %zu SPIR-V words %s after waiting %.1f s for host memory (%zu builds waiting)\n", shader.spirv.size(), admission->Admitted() ? "starts" : "gives up", std::chrono::duration<double>(now - *since).count(), waiting);
             if (!admission->Admitted()) {

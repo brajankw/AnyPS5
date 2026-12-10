@@ -37,8 +37,12 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_module_hook PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77)
     add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_memory_refused COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests memory-refused)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_memory_refused PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COMPILE_RESERVE_MB=17592186044415" SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_memory_refused_no_waiting COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests memory-refused)
+    set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_memory_refused_no_waiting PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COMPILE_RESERVE_MB=17592186044415;APS5_MAX_WAITING_COMPUTE_BUILDS=0" SKIP_RETURN_CODE 77
+            FAIL_REGULAR_EXPRESSION "waits for host memory")
     if(WIN32)
         set_tests_properties(
+            agc_driver_graphics_queue_pipeline_prebuild_memory_refused_no_waiting
             agc_driver_graphics_queue_pipeline_prebuild_memory_refused
             agc_driver_graphics_queue_pipeline_prebuild_module_hook
             agc_driver_graphics_queue_pipeline_prebuild_indirect
