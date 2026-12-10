@@ -529,7 +529,7 @@ std::filesystem::path DiscoverComputeCompileHelperPath() {
         }
     };
     const auto probeDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
-        if (dir.empty()) return {};
+        if (!dir.is_absolute()) return {};
         for (const auto& candidate : {
                  dir / helperName,
                  (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
@@ -550,7 +550,7 @@ std::filesystem::path DiscoverComputeCompileHelperPath() {
 #else
     constexpr std::string_view helperName = "agc_compute_pipeline_replay";
     const auto probeDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
-        if (dir.empty()) return {};
+        if (!dir.is_absolute()) return {};
         for (const auto& candidate : {
                  dir / helperName,
                  (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
