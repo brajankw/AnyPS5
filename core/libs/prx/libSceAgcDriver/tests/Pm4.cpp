@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
@@ -391,6 +392,43 @@ void testComputeVariantLog() {
     check(!log.Note(0x2000u, 0xd, 2, 90, false, inputs(0x100u, 0x111u, 9)), "a line was written past the line limit");
     check(!log.Note(0x3000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)) && !log.Note(0x3000u, 0xe, 1, 100, false, inputs(0x100u, 0x222u, 7)), "a program past the program limit was tracked");
     check(ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(ComputeVariantDispatchInput::Resource1), 0)) == "rsrc1" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Table, 2, 1)) == "image-table[2].keys" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Sampler, 4, 2)) == "sampler[4].dword2", "a variant input is misnamed");
+}
+
+void testPrebuildOrder() {
+    using namespace AgcDriver::DriverDetail;
+    std::atomic<bool> release{false};
+    std::atomic<bool> holding{false};
+    std::mutex orderMutex;
+    std::vector<int> order;
+    SubmitComputePrebuild([&] {
+        holding.store(true);
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!holding.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(holding.load(), "the prebuild pool did not start the holding task");
+    const auto note = [&](int name) {
+        return [&, name] {
+            std::lock_guard lock(orderMutex);
+            order.push_back(name);
+        };
+    };
+    SubmitComputePrebuild(note(3));
+    SubmitComputePrebuild(note(1), true);
+    SubmitComputePrebuild(note(4));
+    SubmitComputePrebuild(note(2), true);
+    release.store(true);
+    const auto finished = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        {
+            std::lock_guard lock(orderMutex);
+            if (order.size() == 4u) break;
+        }
+        check(std::chrono::steady_clock::now() < finished, "the prebuild pool did not run the queued tasks");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard lock(orderMutex);
+    check(order == std::vector<int>{1, 2, 3, 4}, "the prebuild pool did not run builds for dispatches known to run first, in the order they came");
 }
 
 void testSkippedDispatchCounts() {
@@ -3776,6 +3814,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "ahead-prebuild-mismatch") {
             testAheadPrebuildMismatches();
             std::puts("PM4 ahead prebuild mismatch test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "prebuild-order") {
+            testPrebuildOrder();
+            std::puts("PM4 prebuild order test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {

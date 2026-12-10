@@ -2550,7 +2550,7 @@ private:
 
 public:
 
-    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0) {
+    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0, bool first = false) {
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
@@ -2560,6 +2560,7 @@ public:
                 try {
                     if (prepared != nullptr) owner = owned.emplace(prepared, sequence);
                     if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                    else if (first) tasks.insert(std::ranges::find_if(tasks, [](const Task& queued) { return !queued.first; }), Task{std::move(task), prepared, sequence, budgeted, program, {}, true});
                     else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
                 } catch (...) {
                     if (owner != owned.end()) owned.erase(owner);
@@ -2827,6 +2828,7 @@ private:
         bool budgeted = false;
         std::uint64_t program = 0;
         std::chrono::steady_clock::time_point notBefore;
+        bool first = false;
     };
 
     static inline thread_local RegistrationPreparePool* worker = nullptr;
@@ -2955,8 +2957,8 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
     if (auto* pool = RegistrationPreparePool::ExistingPrebuild(); pool != nullptr && !programs.empty()) pool->Prioritize(programs);
 }
 
-void SubmitComputePrebuild(std::function<void()> task) {
-    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+void SubmitComputePrebuild(std::function<void()> task, bool first) {
+    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true, 0, first);
 }
 
 bool TrySubmitComputePrebuild(std::function<void()> task) {

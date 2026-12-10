@@ -826,8 +826,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 auto inputs = profile ? variantInputs() : std::vector<ComputeVariantInput>{};
                 NoteAheadPrebuildRequest(currentPacketOffset(), address, slot);
                 aheadModule.held = false;
+                const bool knownToRun = AheadKnownToRun();
                 try {
-                    SubmitComputePrebuild([localDevice, owned, rebound, capture, shaderMemory, address, slot, inputs = std::move(inputs)]() mutable {
+                    SubmitComputePrebuild([localDevice, owned, rebound, capture, shaderMemory, address, slot, knownToRun, inputs = std::move(inputs)]() mutable {
                         struct Release {
                             ~Release() { EndAheadModule(); }
                         } release;
@@ -853,12 +854,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                                 if (outcome == VulkanDevice::ComputePrebuildOutcome::Built) NoteAheadPrebuild(AheadPrebuild::Built);
                                 else if (outcome == VulkanDevice::ComputePrebuildOutcome::Present) NoteAheadPrebuild(AheadPrebuild::Present);
                                 else if (outcome == VulkanDevice::ComputePrebuildOutcome::Failed) NoteAheadPrebuild(AheadPrebuild::Failed);
-                            });
+                            }, knownToRun);
                         } catch (...) {
                             localDevice->AbandonComputePipelineAhead(*result);
                             NoteAheadPrebuild(AheadPrebuild::Failed);
                         }
-                    });
+                    }, knownToRun);
                 } catch (...) {
                     EndAheadModule();
                     throw;
