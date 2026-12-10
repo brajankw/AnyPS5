@@ -1,6 +1,7 @@
 #include "ComputePipelineFixture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -12,10 +13,12 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -37,7 +40,9 @@ struct Options {
     std::filesystem::path output;
     std::filesystem::path fixtureDirectory;
     std::filesystem::path warmDirectory;
+    std::filesystem::path warmJournal;
     std::vector<std::filesystem::path> mergeInputs;
+    std::size_t minWords = 0u;
     std::uint32_t jobs = 0u;
     bool fixture = false;
     bool inspect = false;
@@ -50,6 +55,7 @@ struct Options {
 
 Options Parse(int argc, char** argv) {
     Options result;
+    bool minWordsSet = false;
     for (int index = 1; index < argc; ++index) {
         const std::string_view argument(argv[index]);
         const auto value = [&](std::filesystem::path& destination) {
@@ -61,6 +67,16 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--output") value(result.output);
         else if (argument == "--write-fixture") value(result.fixtureDirectory);
         else if (argument == "--warm-captures") value(result.warmDirectory);
+        else if (argument == "--warm-journal") value(result.warmJournal);
+        else if (argument == "--min-words") {
+            if (minWordsSet || ++index == argc || *argv[index] == '\0') throw std::runtime_error("missing or repeated option: --min-words");
+            const std::string_view text(argv[index]);
+            std::size_t parsedWords = 0u;
+            const auto parsed = std::from_chars(text.data(), text.data() + text.size(), parsedWords);
+            if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) throw std::runtime_error("invalid --min-words value: " + std::string(text));
+            result.minWords = parsedWords;
+            minWordsSet = true;
+        }
         else if (argument == "--jobs") {
             if (result.jobs != 0u || ++index == argc || *argv[index] == '\0') throw std::runtime_error("missing or repeated option: --jobs");
             const std::string_view text(argv[index]);
@@ -81,18 +97,20 @@ Options Parse(int argc, char** argv) {
         else if (!result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
         else result.source = argument;
     }
-    const auto modes = static_cast<int>(!result.source.empty()) + static_cast<int>(result.fixture) + static_cast<int>(!result.fixtureDirectory.empty()) + static_cast<int>(result.mergeCaches) + static_cast<int>(!result.warmDirectory.empty());
-    if (modes != 1) throw std::runtime_error("select a capture file, --fixture, --write-fixture DIRECTORY, --merge-caches, or --warm-captures DIRECTORY");
+    const bool warming = !result.warmDirectory.empty() || !result.warmJournal.empty();
+    const auto modes = static_cast<int>(!result.source.empty()) + static_cast<int>(result.fixture) + static_cast<int>(!result.fixtureDirectory.empty()) + static_cast<int>(result.mergeCaches) + static_cast<int>(!result.warmDirectory.empty()) + static_cast<int>(!result.warmJournal.empty());
+    if (modes != 1) throw std::runtime_error("select a capture file, --fixture, --write-fixture DIRECTORY, --merge-caches, --warm-captures DIRECTORY, or --warm-journal FILE");
+    if (minWordsSet && result.warmJournal.empty()) throw std::runtime_error("--min-words requires --warm-journal");
     if (!result.fixtureDirectory.empty() && (!result.cacheIn.empty() || !result.cacheOut.empty() || !result.output.empty() || result.inspect || !result.validateSpirv || result.exactSpecialization || result.wrapApvp || result.replaceOutput || result.jobs != 0u)) throw std::runtime_error("--write-fixture cannot be combined with replay options");
     if (result.mergeCaches) {
         if (result.mergeInputs.empty()) throw std::runtime_error("--merge-caches requires at least one input cache file");
         if (result.cacheOut.empty()) throw std::runtime_error("--merge-caches requires --cache-out FILE");
         if (!result.cacheIn.empty() || !result.output.empty() || result.inspect || result.exactSpecialization || result.jobs != 0u) throw std::runtime_error("--merge-caches cannot be combined with replay options");
-    } else if (!result.warmDirectory.empty()) {
-        if (result.cacheOut.empty()) throw std::runtime_error("--warm-captures requires --cache-out FILE");
-        if (!result.output.empty() || result.inspect) throw std::runtime_error("--warm-captures cannot be combined with --output or --inspect");
+    } else if (warming) {
+        if (result.cacheOut.empty()) throw std::runtime_error("--warm-captures and --warm-journal require --cache-out FILE");
+        if (!result.output.empty() || result.inspect) throw std::runtime_error("--warm-captures and --warm-journal cannot be combined with --output or --inspect");
     } else if (result.wrapApvp || result.replaceOutput || result.jobs != 0u) {
-        throw std::runtime_error("--apvp, --replace, and --jobs require --merge-caches or --warm-captures");
+        throw std::runtime_error("--apvp, --replace, and --jobs require --merge-caches, --warm-captures, or --warm-journal");
     }
     for (const auto& path : {result.cacheOut, result.output}) {
         if (!path.empty() && !result.replaceOutput && std::filesystem::exists(path)) throw std::runtime_error("output already exists: " + path.string());
@@ -269,6 +287,100 @@ std::string Report(const Options& options, const AgcDriver::ComputePipelineCaptu
     return output.str();
 }
 
+int WarmCaptures(const Options& options, const char* argv0, std::vector<std::filesystem::path> captures, std::chrono::steady_clock::time_point started) {
+    if (captures.empty()) throw std::runtime_error("no compute pipeline captures to warm");
+    std::vector<std::byte> baseCache;
+    if (!options.cacheIn.empty()) baseCache = ReadCache(options.cacheIn);
+    else if (options.replaceOutput && std::filesystem::exists(options.cacheOut)) baseCache = ReadCache(options.cacheOut);
+    std::vector<std::filesystem::path> pendingCaptures;
+    std::size_t skippedCount = 0u;
+    if (!baseCache.empty()) {
+        AgcDriver::VulkanDevice probeDevice(AgcDriver::VulkanDevice::CompileOnly{});
+        const auto cachedFlags = probeDevice.ProbeCachedComputePipelines(captures, baseCache, options.exactSpecialization);
+        for (std::size_t idx = 0u; idx < captures.size(); ++idx) {
+            if (cachedFlags[idx]) ++skippedCount;
+            else pendingCaptures.push_back(captures[idx]);
+        }
+        if (skippedCount != 0u) std::fprintf(stderr, "[warm] skipped %zu/%zu already cached pipelines\n", skippedCount, captures.size());
+    } else {
+        pendingCaptures = captures;
+    }
+    if (pendingCaptures.empty()) {
+        if (options.wrapApvp) {
+            const auto wrapped = AgcDriver::Graphics::PipelineCache::WrapFilePayload(baseCache);
+            WriteBytes(options.cacheOut, wrapped, options.replaceOutput);
+        } else {
+            WriteBytes(options.cacheOut, baseCache, options.replaceOutput);
+        }
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::cout << "{\"warmed\":0,\"skipped\":" << skippedCount << ",\"failed\":0,\"jobs\":0,\"merged_bytes\":" << baseCache.size() << ",\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
+        return 0;
+    }
+    const auto exe = SelfExecutablePath(argv0);
+    const auto workerCount = std::min<std::size_t>(pendingCaptures.size(), options.jobs != 0u ? options.jobs : std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 16u));
+    std::error_code tempError;
+    const auto tempDir = std::filesystem::temp_directory_path(tempError);
+    if (tempError) throw std::runtime_error("cannot locate temporary directory");
+    const auto stamp = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    std::vector<std::filesystem::path> tempCaches(pendingCaptures.size());
+    std::vector<std::uint8_t> succeeded(pendingCaptures.size(), 0u);
+    std::atomic<std::size_t> nextIndex{0u};
+    std::atomic<std::size_t> finishedCount{0u};
+    std::atomic<std::size_t> failedCount{0u};
+    std::mutex logMutex;
+    struct Cleanup {
+        const std::vector<std::filesystem::path>& files;
+        ~Cleanup() {
+            std::error_code ignored;
+            for (const auto& file : files) {
+                if (!file.empty()) std::filesystem::remove(file, ignored);
+            }
+        }
+    } cleanup{tempCaches};
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (std::size_t worker = 0u; worker < workerCount; ++worker) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const auto idx = nextIndex.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= pendingCaptures.size()) break;
+                const auto outPath = tempDir / ("aps5-warm-" + std::to_string(stamp) + "-" + std::to_string(idx) + ".vkcache");
+                tempCaches[idx] = outPath;
+                const bool ok = SpawnWorker(exe, pendingCaptures[idx], outPath, options.exactSpecialization);
+                succeeded[idx] = ok && std::filesystem::exists(outPath) && std::filesystem::file_size(outPath) >= 32u;
+                const auto done = finishedCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (!succeeded[idx]) failedCount.fetch_add(1u, std::memory_order_relaxed);
+                std::lock_guard lock(logMutex);
+                std::fprintf(stderr, "[warm] %zu/%zu %s (%s)\n", done, pendingCaptures.size(), pendingCaptures[idx].filename().string().c_str(), succeeded[idx] ? "ok" : "failed");
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    std::vector<std::vector<std::byte>> buffers;
+    if (!baseCache.empty()) buffers.push_back(std::move(baseCache));
+    std::size_t mergedOk = 0u;
+    for (std::size_t idx = 0u; idx < pendingCaptures.size(); ++idx) {
+        if (!succeeded[idx]) continue;
+        buffers.push_back(ReadCache(tempCaches[idx]));
+        ++mergedOk;
+    }
+    if (buffers.empty()) throw std::runtime_error("no capture compiled successfully");
+    std::vector<std::span<const std::byte>> views;
+    views.reserve(buffers.size());
+    for (const auto& buffer : buffers) views.emplace_back(buffer);
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+    const auto merged = device.MergePipelineCaches(views);
+    if (options.wrapApvp) {
+        const auto wrapped = AgcDriver::Graphics::PipelineCache::WrapFilePayload(merged);
+        WriteBytes(options.cacheOut, wrapped, options.replaceOutput);
+    } else {
+        WriteBytes(options.cacheOut, merged, options.replaceOutput);
+    }
+    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::cout << "{\"warmed\":" << mergedOk << ",\"skipped\":" << skippedCount << ",\"failed\":" << failedCount.load() << ",\"jobs\":" << workerCount << ",\"merged_bytes\":" << merged.size() << ",\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
+    return failedCount.load() == 0u ? 0 : 1;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -276,6 +388,7 @@ int main(int argc, char** argv) {
         std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect] [--no-validate] [--exact-specialization]\n"
                      "agc_compute_pipeline_replay --merge-caches FILE [FILE ...] --cache-out FILE [--apvp] [--replace]\n"
                      "agc_compute_pipeline_replay --warm-captures DIRECTORY --cache-out FILE [--cache-in FILE] [--jobs N] [--exact-specialization] [--apvp] [--replace]\n"
+                     "agc_compute_pipeline_replay --warm-journal FILE --cache-out FILE [--cache-in FILE] [--min-words N] [--jobs N] [--exact-specialization] [--apvp] [--replace]\n"
                      "agc_compute_pipeline_replay --write-fixture DIRECTORY\n"
                      "--inspect requires APS5_PIPELINE_STATS=1, prints executable counters to stderr and omits benchmark timings.\n"
                      "Compiles one compute pipeline without dispatch. Fresh application cache does not clear driver caches.\n";
@@ -288,103 +401,48 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (!options.warmDirectory.empty()) {
+            const auto started = std::chrono::steady_clock::now();
             std::vector<std::filesystem::path> captures;
             for (const auto& entry : std::filesystem::recursive_directory_iterator(options.warmDirectory)) {
                 if (entry.is_regular_file() && entry.path().extension() == ".aps5cp") captures.push_back(entry.path());
             }
             std::sort(captures.begin(), captures.end());
             if (captures.empty()) throw std::runtime_error("no .aps5cp captures found in " + options.warmDirectory.string());
+            return WarmCaptures(options, argv[0], std::move(captures), started);
+        }
+        if (!options.warmJournal.empty()) {
             const auto started = std::chrono::steady_clock::now();
-            std::vector<std::byte> baseCache;
-            if (!options.cacheIn.empty()) baseCache = ReadCache(options.cacheIn);
-            else if (options.replaceOutput && std::filesystem::exists(options.cacheOut)) baseCache = ReadCache(options.cacheOut);
-            std::vector<std::filesystem::path> pendingCaptures;
-            std::size_t skippedCount = 0u;
-            if (!baseCache.empty()) {
-                AgcDriver::VulkanDevice probeDevice(AgcDriver::VulkanDevice::CompileOnly{});
-                const auto cachedFlags = probeDevice.ProbeCachedComputePipelines(captures, baseCache, options.exactSpecialization);
-                for (std::size_t idx = 0u; idx < captures.size(); ++idx) {
-                    if (cachedFlags[idx]) ++skippedCount;
-                    else pendingCaptures.push_back(captures[idx]);
-                }
-                if (skippedCount != 0u) std::fprintf(stderr, "[warm] skipped %zu/%zu already cached pipelines\n", skippedCount, captures.size());
-            } else {
-                pendingCaptures = captures;
-            }
-            if (pendingCaptures.empty()) {
-                if (options.wrapApvp) {
-                    const auto wrapped = AgcDriver::Graphics::PipelineCache::WrapFilePayload(baseCache);
-                    WriteBytes(options.cacheOut, wrapped, options.replaceOutput);
-                } else {
-                    WriteBytes(options.cacheOut, baseCache, options.replaceOutput);
-                }
-                const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-                std::cout << "{\"warmed\":0,\"skipped\":" << skippedCount << ",\"failed\":0,\"jobs\":0,\"merged_bytes\":" << baseCache.size() << ",\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
-                return 0;
-            }
-            const auto exe = SelfExecutablePath(argv[0]);
-            const auto workerCount = std::min<std::size_t>(pendingCaptures.size(), options.jobs != 0u ? options.jobs : std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 16u));
+            const auto entries = AgcDriver::Graphics::ReadJournalComputePipelines(options.warmJournal);
             std::error_code tempError;
-            const auto tempDir = std::filesystem::temp_directory_path(tempError);
+            const auto tempRoot = std::filesystem::temp_directory_path(tempError);
             if (tempError) throw std::runtime_error("cannot locate temporary directory");
             const auto stamp = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-            std::vector<std::filesystem::path> tempCaches(pendingCaptures.size());
-            std::vector<std::uint8_t> succeeded(pendingCaptures.size(), 0u);
-            std::atomic<std::size_t> nextIndex{0u};
-            std::atomic<std::size_t> finishedCount{0u};
-            std::atomic<std::size_t> failedCount{0u};
-            std::mutex logMutex;
-            struct Cleanup {
-                const std::vector<std::filesystem::path>& files;
-                ~Cleanup() {
+            const auto stagingDir = tempRoot / ("aps5-journal-warm-" + std::to_string(stamp));
+            std::filesystem::create_directories(stagingDir);
+            struct StagingCleanup {
+                std::filesystem::path dir;
+                ~StagingCleanup() {
                     std::error_code ignored;
-                    for (const auto& file : files) {
-                        if (!file.empty()) std::filesystem::remove(file, ignored);
-                    }
+                    std::filesystem::remove_all(dir, ignored);
                 }
-            } cleanup{tempCaches};
-            std::vector<std::thread> workers;
-            workers.reserve(workerCount);
-            for (std::size_t worker = 0u; worker < workerCount; ++worker) {
-                workers.emplace_back([&] {
-                    for (;;) {
-                        const auto idx = nextIndex.fetch_add(1u, std::memory_order_relaxed);
-                        if (idx >= pendingCaptures.size()) break;
-                        const auto outPath = tempDir / ("aps5-warm-" + std::to_string(stamp) + "-" + std::to_string(idx) + ".vkcache");
-                        tempCaches[idx] = outPath;
-                        const bool ok = SpawnWorker(exe, pendingCaptures[idx], outPath, options.exactSpecialization);
-                        succeeded[idx] = ok && std::filesystem::exists(outPath) && std::filesystem::file_size(outPath) >= 32u;
-                        const auto done = finishedCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                        if (!succeeded[idx]) failedCount.fetch_add(1u, std::memory_order_relaxed);
-                        std::lock_guard lock(logMutex);
-                        std::fprintf(stderr, "[warm] %zu/%zu %s (%s)\n", done, pendingCaptures.size(), pendingCaptures[idx].filename().string().c_str(), succeeded[idx] ? "ok" : "failed");
-                    }
-                });
+            } stagingCleanup{stagingDir};
+            std::vector<std::filesystem::path> captures;
+            {
+                AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+                const auto fingerprint = device.JournalDeviceFingerprint();
+                std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> seen;
+                for (const auto& entry : entries) {
+                    if (entry.device != fingerprint) continue;
+                    if (!seen.emplace(entry.identity, entry.pushConstants).second) continue;
+                    const auto module = AgcDriver::Graphics::ReadJournalComputeModule(options.warmJournal, entry);
+                    if (module->spirv.size() < options.minWords) continue;
+                    const auto capture = device.DescribeComputePipeline(*module, entry.pushConstants);
+                    captures.push_back(capture.Write(stagingDir));
+                }
             }
-            for (auto& worker : workers) worker.join();
-            std::vector<std::vector<std::byte>> buffers;
-            if (!baseCache.empty()) buffers.push_back(std::move(baseCache));
-            std::size_t mergedOk = 0u;
-            for (std::size_t idx = 0u; idx < pendingCaptures.size(); ++idx) {
-                if (!succeeded[idx]) continue;
-                buffers.push_back(ReadCache(tempCaches[idx]));
-                ++mergedOk;
-            }
-            if (buffers.empty()) throw std::runtime_error("no capture compiled successfully");
-            std::vector<std::span<const std::byte>> views;
-            views.reserve(buffers.size());
-            for (const auto& buffer : buffers) views.emplace_back(buffer);
-            AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
-            const auto merged = device.MergePipelineCaches(views);
-            if (options.wrapApvp) {
-                const auto wrapped = AgcDriver::Graphics::PipelineCache::WrapFilePayload(merged);
-                WriteBytes(options.cacheOut, wrapped, options.replaceOutput);
-            } else {
-                WriteBytes(options.cacheOut, merged, options.replaceOutput);
-            }
-            const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-            std::cout << "{\"warmed\":" << mergedOk << ",\"skipped\":" << skippedCount << ",\"failed\":" << failedCount.load() << ",\"jobs\":" << workerCount << ",\"merged_bytes\":" << merged.size() << ",\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
-            return failedCount.load() == 0u ? 0 : 1;
+            std::sort(captures.begin(), captures.end());
+            if (captures.empty()) throw std::runtime_error("no matching compute pipelines found in " + options.warmJournal.string());
+            return WarmCaptures(options, argv[0], std::move(captures), started);
         }
         if (options.mergeCaches) {
             std::vector<std::vector<std::byte>> buffers;
