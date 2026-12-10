@@ -13,9 +13,11 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ShaderRecompiler {
 struct RecompileResult;
+struct ResourceSnapshot;
 }
 
 namespace AgcDriver::DriverDetail {
@@ -47,6 +49,44 @@ std::uint64_t AheadPrebuilds(AheadPrebuild what);
 void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<const ShaderRecompiler::RecompileResult> result);
 void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const ShaderRecompiler::RecompileResult* result);
 void ForgetAheadPrebuildRequests();
+
+enum class ComputeVariantInputKind : std::uint32_t { Dispatch, User, Buffer, Image, Sampler, Specialization, Table };
+enum class ComputeVariantDispatchInput : std::uint32_t { Initiator, Resource1, Resource2, Wave, PartialX, PartialY, PartialZ, WindowSelects, GroupLayout, Tables, NullRootReads, SrtPoison, UniformFill };
+
+struct ComputeVariantInput {
+    std::uint32_t id = 0;
+    std::uint32_t value = 0;
+};
+
+std::uint32_t ComputeVariantInputId(ComputeVariantInputKind kind, std::uint32_t index, std::uint32_t word);
+std::string ComputeVariantInputName(std::uint32_t id);
+void AppendComputeVariantInputs(std::vector<ComputeVariantInput>& inputs, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot);
+
+class ComputeVariantLog {
+public:
+    ComputeVariantLog(std::size_t lineLimit, std::size_t programLimit, std::size_t variantLimit);
+    std::optional<std::string> Note(std::uint64_t program, std::uint64_t variant, std::uint64_t frontEnd, std::size_t words, bool ahead, std::vector<ComputeVariantInput> inputs);
+
+private:
+    struct Variant {
+        std::uint64_t id = 0;
+        std::uint64_t frontEnd = 0;
+        std::size_t words = 0;
+        std::vector<ComputeVariantInput> inputs;
+    };
+    struct Program {
+        std::vector<Variant> variants;
+        std::map<std::uint32_t, std::uint32_t> varying;
+    };
+    std::mutex mutex;
+    std::map<std::uint64_t, Program> programs;
+    std::size_t lines = 0;
+    std::size_t lineLimit;
+    std::size_t programLimit;
+    std::size_t variantLimit;
+};
+
+void NoteComputeVariant(std::uint64_t program, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot, std::vector<ComputeVariantInput> inputs, bool ahead);
 
 class SlidingWaitBudget {
 public:

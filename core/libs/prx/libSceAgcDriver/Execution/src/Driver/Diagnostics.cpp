@@ -1,7 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "Recompiler.hpp"
 #include "ThreadOwned.hpp"
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -201,6 +204,168 @@ void ForgetAheadPrebuildRequests() {
     if (requests.empty()) return;
     aheadPrebuilds[static_cast<std::size_t>(AheadPrebuild::Unreached)].fetch_add(requests.size(), std::memory_order_relaxed);
     requests.clear();
+}
+
+std::uint32_t ComputeVariantInputId(ComputeVariantInputKind kind, std::uint32_t index, std::uint32_t word) {
+    if (kind == ComputeVariantInputKind::Specialization) return (static_cast<std::uint32_t>(kind) << 28u) | (index & 0x0fffffffu);
+    return (static_cast<std::uint32_t>(kind) << 28u) | ((index & 0xfffffu) << 8u) | (word & 0xffu);
+}
+
+std::string ComputeVariantInputName(std::uint32_t id) {
+    const auto kind = static_cast<ComputeVariantInputKind>(id >> 28u);
+    const auto index = (id >> 8u) & 0xfffffu;
+    const auto word = id & 0xffu;
+    static constexpr const char* dispatchNames[] = {"initiator", "rsrc1", "rsrc2", "wave", "partial-threads.x", "partial-threads.y", "partial-threads.z", "window-selects", "group-layout", "image-tables", "null-root-reads", "srt-poison", "uniform-fill"};
+    static constexpr const char* tableNames[] = {"records", "keys", "fault", "flags", "stride", "offset", "dwords"};
+    switch (kind) {
+        case ComputeVariantInputKind::Dispatch: return index < std::size(dispatchNames) ? dispatchNames[index] : "dispatch[" + std::to_string(index) + "]";
+        case ComputeVariantInputKind::User: return "user[" + std::to_string(index) + "]";
+        case ComputeVariantInputKind::Buffer: return "buffer[" + std::to_string(index) + "].dword" + std::to_string(word);
+        case ComputeVariantInputKind::Image: return "image[" + std::to_string(index) + "].dword" + std::to_string(word);
+        case ComputeVariantInputKind::Sampler: return "sampler[" + std::to_string(index) + "].dword" + std::to_string(word);
+        case ComputeVariantInputKind::Specialization: {
+            char text[48];
+            std::snprintf(text, sizeof(text), "specialization 0x%x", id & 0x0fffffffu);
+            return text;
+        }
+        case ComputeVariantInputKind::Table: return "image-table[" + std::to_string(index) + "]." + (word < std::size(tableNames) ? std::string(tableNames[word]) : std::to_string(word));
+    }
+    return "input " + std::to_string(id);
+}
+
+void AppendComputeVariantInputs(std::vector<ComputeVariantInput>& inputs, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot) {
+    for (const auto& constant : result.specialization) inputs.push_back({ComputeVariantInputId(ComputeVariantInputKind::Specialization, constant.id, 0), constant.value});
+    if (snapshot == nullptr) return;
+    const auto descriptors = [&](ComputeVariantInputKind kind, const std::vector<ShaderRecompiler::DescriptorValue>& values) {
+        for (std::uint32_t index = 0; index < values.size(); ++index) {
+            const auto& value = values[index];
+            for (std::uint32_t word = 0; word < std::min<std::uint32_t>(value.dwordCount, static_cast<std::uint32_t>(value.dwords.size())); ++word) inputs.push_back({ComputeVariantInputId(kind, index, word), value.dwords[word]});
+        }
+    };
+    descriptors(ComputeVariantInputKind::Buffer, snapshot->buffers);
+    descriptors(ComputeVariantInputKind::Image, snapshot->images);
+    descriptors(ComputeVariantInputKind::Sampler, snapshot->samplers);
+    const auto dispatchInput = [](ComputeVariantDispatchInput input) { return ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(input), 0); };
+    inputs.push_back({dispatchInput(ComputeVariantDispatchInput::Tables), static_cast<std::uint32_t>(snapshot->tables.tables.size())});
+    inputs.push_back({dispatchInput(ComputeVariantDispatchInput::NullRootReads), snapshot->nullRootReads});
+    inputs.push_back({dispatchInput(ComputeVariantDispatchInput::SrtPoison), static_cast<std::uint32_t>(snapshot->srtPoison.size())});
+    inputs.push_back({dispatchInput(ComputeVariantDispatchInput::UniformFill), static_cast<std::uint32_t>(snapshot->uniformFill.kind) | (snapshot->uniformFill.resource << 8u)});
+    for (std::uint32_t index = 0; index < snapshot->tables.tables.size(); ++index) {
+        const auto& table = snapshot->tables.tables[index];
+        const std::uint32_t flags = (table.outside ? 1u : 0u) | (table.nested ? 2u : 0u) | (table.pointerKeyed ? 4u : 0u) | (table.pointer ? 8u : 0u) | (table.indirect ? 16u : 0u);
+        const std::array<std::uint32_t, 7> words{table.records, table.keys, table.fault, flags, table.stride, table.offset, table.dwords};
+        for (std::uint32_t word = 0; word < words.size(); ++word) inputs.push_back({ComputeVariantInputId(ComputeVariantInputKind::Table, index, word), words[word]});
+    }
+}
+
+ComputeVariantLog::ComputeVariantLog(std::size_t lineLimit, std::size_t programLimit, std::size_t variantLimit) : lineLimit(lineLimit), programLimit(programLimit), variantLimit(variantLimit) {}
+
+std::optional<std::string> ComputeVariantLog::Note(std::uint64_t program, std::uint64_t variant, std::uint64_t frontEnd, std::size_t words, bool ahead, std::vector<ComputeVariantInput> inputs) {
+    std::sort(inputs.begin(), inputs.end(), [](const ComputeVariantInput& left, const ComputeVariantInput& right) { return left.id < right.id; });
+    inputs.erase(std::unique(inputs.begin(), inputs.end(), [](const ComputeVariantInput& left, const ComputeVariantInput& right) { return left.id == right.id; }), inputs.end());
+    std::lock_guard lock(mutex);
+    auto found = programs.find(program);
+    if (found == programs.end()) {
+        if (programs.size() >= programLimit) return std::nullopt;
+        found = programs.emplace(program, Program{}).first;
+    }
+    auto& state = found->second;
+    struct Difference {
+        std::uint32_t id;
+        std::optional<std::uint32_t> before;
+        std::optional<std::uint32_t> after;
+    };
+    const auto compare = [&](const std::vector<ComputeVariantInput>& before, std::vector<Difference>* differences, std::size_t& varying) {
+        std::size_t count = 0;
+        auto left = before.begin();
+        auto right = inputs.begin();
+        while (left != before.end() || right != inputs.end()) {
+            if (right == inputs.end() || (left != before.end() && left->id < right->id)) {
+                ++count;
+                if (differences != nullptr) differences->push_back({left->id, left->value, std::nullopt});
+                ++left;
+            } else if (left == before.end() || right->id < left->id) {
+                ++count;
+                if (differences != nullptr) differences->push_back({right->id, std::nullopt, right->value});
+                ++right;
+            } else {
+                if (left->value != right->value) {
+                    const auto noise = state.varying.find(left->id);
+                    if (noise != state.varying.end() && ((left->value ^ right->value) & ~noise->second) == 0u) {
+                        ++varying;
+                    } else {
+                        ++count;
+                        if (differences != nullptr) differences->push_back({left->id, left->value, right->value});
+                    }
+                }
+                ++left;
+                ++right;
+            }
+        }
+        return count;
+    };
+    for (auto& known : state.variants) {
+        if (known.id != variant) continue;
+        auto left = known.inputs.begin();
+        for (const auto& input : inputs) {
+            while (left != known.inputs.end() && left->id < input.id) ++left;
+            if (left != known.inputs.end() && left->id == input.id && left->value != input.value) state.varying[input.id] |= left->value ^ input.value;
+        }
+        return std::nullopt;
+    }
+    if (state.variants.empty()) {
+        state.variants.push_back({variant, frontEnd, words, std::move(inputs)});
+        return std::nullopt;
+    }
+    const Variant* nearest = nullptr;
+    std::size_t fewest = std::numeric_limits<std::size_t>::max();
+    for (const auto& known : state.variants) {
+        std::size_t varying = 0;
+        if (const auto count = compare(known.inputs, nullptr, varying); count < fewest) {
+            fewest = count;
+            nearest = &known;
+        }
+    }
+    std::optional<std::string> line;
+    if (lines < lineLimit) {
+        ++lines;
+        std::vector<Difference> differences;
+        std::size_t varying = 0;
+        compare(nearest->inputs, &differences, varying);
+        char head[320];
+        std::snprintf(head, sizeof(head), "[compute-variant] program 0x%llx: variant %016llx (%zu SPIR-V words, %s) is new; it differs from variant %016llx (%zu SPIR-V words, %s front end) in %zu inputs, leaving out %zu that also changed within one variant:",
+                      static_cast<unsigned long long>(program), static_cast<unsigned long long>(variant), words, ahead ? "ahead" : "at use", static_cast<unsigned long long>(nearest->id), nearest->words, nearest->frontEnd == frontEnd ? "same" : "another", differences.size(), varying);
+        std::string text = head;
+        constexpr std::size_t MaxListed = 24;
+        for (std::size_t index = 0; index < differences.size() && index < MaxListed; ++index) {
+            const auto& difference = differences[index];
+            char item[160];
+            const auto value = [](const std::optional<std::uint32_t>& word) {
+                char hex[16];
+                std::snprintf(hex, sizeof(hex), "0x%x", word.value_or(0u));
+                return word ? std::string(hex) : std::string("absent");
+            };
+            std::snprintf(item, sizeof(item), " %s %s->%s", ComputeVariantInputName(difference.id).c_str(), value(difference.before).c_str(), value(difference.after).c_str());
+            text += item;
+            if (difference.before && difference.after) {
+                std::snprintf(item, sizeof(item), " (bits 0x%x)", *difference.before ^ *difference.after);
+                text += item;
+            }
+            text += index + 1 < differences.size() && index + 1 < MaxListed ? ";" : "";
+        }
+        if (differences.size() > MaxListed) text += " ...";
+        if (lines == lineLimit) text += " (last [compute-variant] line of this run)";
+        line = text + "\n";
+    }
+    if (state.variants.size() < variantLimit) state.variants.push_back({variant, frontEnd, words, std::move(inputs)});
+    return line;
+}
+
+void NoteComputeVariant(std::uint64_t program, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot, std::vector<ComputeVariantInput> inputs, bool ahead) {
+    static ComputeVariantLog log(512, 4096, 16);
+    AppendComputeVariantInputs(inputs, result, snapshot);
+    const auto identity = Graphics::DescribedPipelineIdentity(result);
+    if (const auto line = log.Note(program, identity.high, result.variantId, result.spirv.size(), ahead, std::move(inputs))) AgcDriver::ProfilePrint_nid_no_patch("%s", line->c_str());
 }
 
 SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}

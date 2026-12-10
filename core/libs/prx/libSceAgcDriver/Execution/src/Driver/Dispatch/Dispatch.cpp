@@ -810,6 +810,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 compiledResult = materialize();
             }
             timing.Mark("materialize");
+            if (profile && compiledResult->spirv.size() > 100000u) {
+                const auto dispatchInput = [](ComputeVariantDispatchInput input) { return ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(input), 0); };
+                std::vector<ComputeVariantInput> inputs{
+                    {dispatchInput(ComputeVariantDispatchInput::Initiator), packet[4]},
+                    {dispatchInput(ComputeVariantDispatchInput::Resource1), readRegister(queue.shader, 0x212)},
+                    {dispatchInput(ComputeVariantDispatchInput::Resource2), readRegister(queue.shader, 0x213)},
+                    {dispatchInput(ComputeVariantDispatchInput::Wave), request.context.waveSize},
+                    {dispatchInput(ComputeVariantDispatchInput::PartialX), compute.partialThreads[0]},
+                    {dispatchInput(ComputeVariantDispatchInput::PartialY), compute.partialThreads[1]},
+                    {dispatchInput(ComputeVariantDispatchInput::PartialZ), compute.partialThreads[2]},
+                    {dispatchInput(ComputeVariantDispatchInput::WindowSelects), request.target.windowSelects ? 1u : 0u},
+                    {dispatchInput(ComputeVariantDispatchInput::GroupLayout), threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}};
+                for (std::uint32_t index = 0; index < userData.size(); ++index) inputs.push_back({ComputeVariantInputId(ComputeVariantInputKind::User, index, 0), userData[index]});
+                NoteComputeVariant(address, *compiledResult, capture != nullptr ? &capture->snapshot : nullptr, std::move(inputs), resolving);
+            }
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();

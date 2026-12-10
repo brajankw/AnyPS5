@@ -330,6 +330,33 @@ void testAheadPrebuildMismatches() {
     check(unreached() == unreachedStart + 3u && used() == usedStart + 2u, "forgetting no requests changed the counts");
 }
 
+void testComputeVariantLog() {
+    using namespace AgcDriver::DriverDetail;
+    const auto buffer = [](std::uint32_t index, std::uint32_t word) { return ComputeVariantInputId(ComputeVariantInputKind::Buffer, index, word); };
+    const auto image = [](std::uint32_t index, std::uint32_t word) { return ComputeVariantInputId(ComputeVariantInputKind::Image, index, word); };
+    const auto user = [](std::uint32_t index) { return ComputeVariantInputId(ComputeVariantInputKind::User, index, 0); };
+    const auto inputs = [&](std::uint32_t base, std::uint32_t swizzle, std::uint32_t userWord) {
+        return std::vector<ComputeVariantInput>{{image(1, 3), swizzle}, {buffer(0, 0), base}, {buffer(0, 3), 0x31016facu}, {user(2), userWord}};
+    };
+    ComputeVariantLog log(2, 2, 4);
+    check(!log.Note(0x1000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)), "the first variant of a program was reported as new");
+    check(!log.Note(0x1000u, 0xa, 1, 100, false, inputs(0x200u, 0xfacu, 7)), "a variant seen before was reported as new");
+    const auto line = log.Note(0x1000u, 0xb, 1, 120, true, inputs(0x300u, 0x688u, 7));
+    check(line.has_value(), "a second variant of a program was not reported");
+    check(line->find("program 0x1000") != std::string::npos && line->find("variant 000000000000000b") != std::string::npos && line->find("variant 000000000000000a") != std::string::npos, (std::string("the variant line does not name the program and both variants: ") + *line).c_str());
+    check(line->find("image[1].dword3 0xfac->0x688") != std::string::npos, (std::string("the variant line does not name the image word that differs: ") + *line).c_str());
+    check(line->find("buffer[0].dword0") == std::string::npos && line->find("in 1 inputs, leaving out 1") != std::string::npos, (std::string("the variant line listed a word that also changed within one variant: ") + *line).c_str());
+    check(line->find("ahead") != std::string::npos && line->find("same front end") != std::string::npos, (std::string("the variant line does not say how it was built and whether the front end differs: ") + *line).c_str());
+    check(!log.Note(0x1000u, 0xb, 1, 120, false, inputs(0x400u, 0x688u, 7)), "a second variant seen again was reported as new");
+    check(!log.Note(0x2000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)), "the first variant of another program was reported as new");
+    const auto userLine = log.Note(0x2000u, 0xc, 2, 90, false, inputs(0x100u, 0xfacu, 9));
+    check(userLine.has_value() && userLine->find("user[2] 0x7->0x9") != std::string::npos && userLine->find("another front end") != std::string::npos, (std::string("a user data word that differs was not named: ") + userLine.value_or(std::string("no line"))).c_str());
+    check(userLine->find("last [compute-variant] line") != std::string::npos, "the last line within the limit does not say so");
+    check(!log.Note(0x2000u, 0xd, 2, 90, false, inputs(0x100u, 0x111u, 9)), "a line was written past the line limit");
+    check(!log.Note(0x3000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)) && !log.Note(0x3000u, 0xe, 1, 100, false, inputs(0x100u, 0x222u, 7)), "a program past the program limit was tracked");
+    check(ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(ComputeVariantDispatchInput::Resource1), 0)) == "rsrc1" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Table, 2, 1)) == "image-table[2].keys" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Sampler, 4, 2)) == "sampler[4].dword2", "a variant input is misnamed");
+}
+
 void testContextRegRmw() {
     AgcDriver::QueueState state;
     execute(state, makePacket(0x69, {0x202, 0x12345678}));
@@ -3644,6 +3671,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "ahead-prebuild-mismatch") {
             testAheadPrebuildMismatches();
             std::puts("PM4 ahead prebuild mismatch test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "compute-variant-log") {
+            testComputeVariantLog();
+            std::puts("PM4 compute variant log test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {

@@ -120,8 +120,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_pm4_context_reg_rmw PROPERTIES TIMEOUT 30)
     add_test(NAME agc_driver_pm4_ahead_prebuild_mismatch COMMAND agc_driver_pm4_tests ahead-prebuild-mismatch)
     set_tests_properties(agc_driver_pm4_ahead_prebuild_mismatch PROPERTIES TIMEOUT 30)
+    add_test(NAME agc_driver_pm4_compute_variant_log COMMAND agc_driver_pm4_tests compute-variant-log)
+    set_tests_properties(agc_driver_pm4_compute_variant_log PROPERTIES TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_driver_pm4_context_reg_rmw agc_driver_pm4_ahead_prebuild_mismatch PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_pm4_context_reg_rmw agc_driver_pm4_ahead_prebuild_mismatch agc_driver_pm4_compute_variant_log PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     agc_add_default_test(agc_driver_graphics_tests)
