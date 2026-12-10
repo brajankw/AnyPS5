@@ -35,18 +35,30 @@ alignas(256) constexpr std::array<std::uint32_t, 77> BallotCode{
     0xe0702030, 0x80010a00, 0xe0702034, 0x80010b00, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 12> ExchangeCode{
+    0x34020082, 0xd8340000, 0x00000001, 0xbf8cc07f, 0x3a0402ff, 0x00000080, 0xd8d80000, 0x03000002,
+    0xbf8cc07f, 0xe0702000, 0x80010300, 0xbf810000,
+};
+
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t records) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | ((Stride * 4u) << 16u), records, 0x11016facu};
 }
 
-void Run(AgcDriver::VulkanDevice& device, bool spanned, std::uint32_t threads) {
+std::size_t Barriers(const ShaderRecompiler::SharedSpirv& spirv) {
+    std::size_t count = 0;
+    for (std::size_t cursor = 5; cursor < spirv.size() && (spirv.data()[cursor] >> 16u) != 0u; cursor += spirv.data()[cursor] >> 16u) {
+        if ((spirv.data()[cursor] & 0xffffu) == 224u) ++count;
+    }
+    return count;
+}
+
+std::size_t Run(AgcDriver::VulkanDevice& device, bool spanned, std::uint32_t threads, std::span<const std::uint32_t> code) {
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
     const auto output = BufferDescriptor(Output.data(), threads);
     std::copy(output.begin(), output.end(), userData.begin() + 4);
-    const auto address = reinterpret_cast<std::uintptr_t>(BallotCode.data());
-    const std::span<const std::uint32_t> code{BallotCode};
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{address, std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{threads, 1, 1}, Lanes * 2u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -61,6 +73,7 @@ void Run(AgcDriver::VulkanDevice& device, bool spanned, std::uint32_t threads) {
     Require(result.fullSubgroups == spanned, spanned ? "the program did not span two host subgroups" : "the program spans host subgroups without APS5_SPANNED_WAVE");
     device.Dispatch(result, 1, 1, 1, {}, address);
     device.WaitIdle();
+    return Barriers(result.spirv);
 }
 
 std::uint64_t Ballot(std::uint32_t wave, const std::function<bool(std::uint32_t)>& predicate) {
@@ -126,8 +139,13 @@ int main() {
             if (spanned && !spannable) continue;
             for (const std::uint32_t threads : {Lanes, MaxThreads}) {
                 for (std::uint32_t repeat = 0; repeat < 4; ++repeat) {
-                    Run(*device, spanned, threads);
+                    Run(*device, spanned, threads, BallotCode);
                     Check(spanned, threads);
+                    const auto barriers = Run(*device, spanned, threads, ExchangeCode);
+                    Require(!spanned || barriers != 0u, "spanned " + std::to_string(threads) + " threads: no barrier orders one half's LDS write before the other half's read");
+                    for (std::uint32_t lane = 0; lane < threads; ++lane) {
+                        Require(Output[lane * Stride] == (lane ^ 32u), std::string(spanned ? "spanned" : "two-lane") + " " + std::to_string(threads) + " threads: lane " + std::to_string(lane) + " read " + std::to_string(Output[lane * Stride]) + " from the other half's LDS word, expected " + std::to_string(lane ^ 32u));
+                    }
                 }
             }
         }

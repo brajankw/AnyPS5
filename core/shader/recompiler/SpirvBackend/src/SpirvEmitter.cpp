@@ -75,6 +75,7 @@ std::uint32_t WaveLdsScope(const IrProgram& program, const ShaderWorkgroupInputI
     // two real subgroups, so only the workgroup scope covers it; hosts wider than 32 lanes are not
     // distinguished from that case and get the same, still correct, scope.
     if (laneCount == 2u || (program.WaveSize() == workgroup->hostSubgroupSize && workgroup->hostSubgroupSize <= 32u)) return spv::ScopeSubgroup;
+    if (program.WaveSize() > workgroup->hostSubgroupSize) return spv::ScopeWorkgroup;
     return threads <= program.WaveSize() ? spv::ScopeWorkgroup : 0u;
 }
 
