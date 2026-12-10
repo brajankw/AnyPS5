@@ -473,7 +473,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 13> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer"};
+constexpr std::array<std::string_view, 14> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-pinned", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -544,6 +544,29 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         Check(Read(sibling) == before, "seeding changed the sibling's file");
         Check(caches.empty(), "seeding leaked Vulkan objects");
         std::puts("seed-merge: merged the sibling's cache, saved it to the folder's own file and left the sibling alone");
+        return 0;
+    }
+    if (mode == "seed-pinned") {
+        const auto olderFile = MakeSibling(root, context, properties, older, 2048);
+        const auto newerFile = MakeSibling(root, context, properties, newer, 8192);
+        SetAge(olderFile, 2h);
+        SetAge(newerFile, 0h);
+        SetEnvironment("APS5_PIPELINE_CACHE_SEED_KEY", "0000000000000003");
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 0 && CacheSize(cache.Handle()) == 64, "a pin naming no folder seeded from another sibling");
+        }
+        Check(!std::filesystem::exists(marker), "a pin naming no folder marked the folder seeded");
+        SetEnvironment("APS5_PIPELINE_CACHE_SEED_KEY", older.c_str());
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 1 && CacheSize(cache.Handle()) == 2048, "the pinned sibling was not the one merged");
+        }
+        SetEnvironment("APS5_PIPELINE_CACHE_SEED_KEY", nullptr);
+        Check(Text(marker) == older + "\n", "the marker does not name the pinned sibling");
+        std::puts("seed-pinned: merged the pinned sibling, not the newest, and a pin naming no folder seeded nothing");
         return 0;
     }
     if (mode == "seed-newest" || mode == "seed-once") {

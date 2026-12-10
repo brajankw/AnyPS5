@@ -373,13 +373,15 @@ void PipelineCache::seedFromSibling() try {
     const auto nativeRoot = hostPath(root, error);
     if (error) return;
     const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+    const char* pinned = std::getenv("APS5_PIPELINE_CACHE_SEED_KEY");
+    const auto pin = std::filesystem::path(pinned != nullptr ? pinned : "").native();
     std::filesystem::path newest;
     std::filesystem::file_time_type newestTime{};
     for (std::filesystem::directory_iterator it(nativeRoot, error), end; !error && it != end; it.increment(error)) {
         std::error_code entryError;
         const auto folder = it->path().filename();
         const auto& key = folder.native();
-        if (key.size() != 16 || key.find_first_not_of(hexDigits) != key.npos || folder == own.filename()) continue;
+        if (key.size() != 16 || key.find_first_not_of(hexDigits) != key.npos || folder == own.filename() || (!pin.empty() && key != pin)) continue;
         const bool directory = it->is_directory(entryError);
         if (entryError == std::errc::no_such_file_or_directory) continue;
         if (entryError) return;
@@ -397,6 +399,10 @@ void PipelineCache::seedFromSibling() try {
     }
     if (error) return;
     if (newest.empty()) {
+        if (!pin.empty()) {
+            std::fprintf(stderr, "[pipeline-cache] not seeding: APS5_PIPELINE_CACHE_SEED_KEY=%s names no other key folder with %s\n", pinned, path.filename().string().c_str());
+            return;
+        }
         markSeeded("none");
         return;
     }
