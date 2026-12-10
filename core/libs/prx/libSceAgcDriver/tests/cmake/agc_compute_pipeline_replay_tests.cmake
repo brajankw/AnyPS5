@@ -13,3 +13,14 @@ if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS)
     set_tests_properties(agc_compute_pipeline_replay PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
     add_dependencies(agc_compute_pipeline_replay_tests agc_compute_pipeline_replay agc_driver_branch_past_endpgm_tests)
 endif()
+
+if(BUILD_TESTING)
+    add_test(NAME agc_compute_pipeline_warm_failure COMMAND ${CMAKE_COMMAND}
+            -DREPLAY=$<TARGET_FILE:agc_compute_pipeline_replay>
+            -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/capture-tests
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ComputePipelineWarmFailure.cmake)
+    set_tests_properties(agc_compute_pipeline_warm_failure PROPERTIES TIMEOUT 300 SKIP_REGULAR_EXPRESSION "compute pipeline warm failure: skipped")
+    if(WIN32)
+        set_tests_properties(agc_compute_pipeline_warm_failure PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

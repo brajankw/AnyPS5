@@ -347,7 +347,9 @@ int WarmCaptures(const Options& options, const char* argv0, std::vector<std::fil
                 const auto outPath = tempDir / ("aps5-warm-" + std::to_string(stamp) + "-" + std::to_string(idx) + ".vkcache");
                 tempCaches[idx] = outPath;
                 const bool ok = SpawnWorker(exe, pendingCaptures[idx], outPath, options.exactSpecialization);
-                succeeded[idx] = ok && std::filesystem::exists(outPath) && std::filesystem::file_size(outPath) >= 32u;
+                std::error_code sizeError;
+                const auto outBytes = std::filesystem::file_size(outPath, sizeError);
+                succeeded[idx] = ok && !sizeError && outBytes >= 32u;
                 const auto done = finishedCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
                 if (!succeeded[idx]) failedCount.fetch_add(1u, std::memory_order_relaxed);
                 std::lock_guard lock(logMutex);
@@ -356,6 +358,12 @@ int WarmCaptures(const Options& options, const char* argv0, std::vector<std::fil
         });
     }
     for (auto& worker : workers) worker.join();
+    if (const auto failed = failedCount.load(); failed != 0u) {
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "[warm] %zu of %zu pipelines failed to compile; %s was not written\n", failed, pendingCaptures.size(), options.cacheOut.string().c_str());
+        std::cout << "{\"warmed\":0,\"skipped\":" << skippedCount << ",\"failed\":" << failed << ",\"jobs\":" << workerCount << ",\"merged_bytes\":0,\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
+        return 1;
+    }
     std::vector<std::vector<std::byte>> buffers;
     if (!baseCache.empty()) buffers.push_back(std::move(baseCache));
     std::size_t mergedOk = 0u;
@@ -377,8 +385,8 @@ int WarmCaptures(const Options& options, const char* argv0, std::vector<std::fil
         WriteBytes(options.cacheOut, merged, options.replaceOutput);
     }
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    std::cout << "{\"warmed\":" << mergedOk << ",\"skipped\":" << skippedCount << ",\"failed\":" << failedCount.load() << ",\"jobs\":" << workerCount << ",\"merged_bytes\":" << merged.size() << ",\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
-    return failedCount.load() == 0u ? 0 : 1;
+    std::cout << "{\"warmed\":" << mergedOk << ",\"skipped\":" << skippedCount << ",\"failed\":0,\"jobs\":" << workerCount << ",\"merged_bytes\":" << merged.size() << ",\"apvp\":" << (options.wrapApvp ? "true" : "false") << ",\"seconds\":" << std::fixed << std::setprecision(2) << seconds << "}\n";
+    return 0;
 }
 
 }
@@ -441,6 +449,7 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(captures.begin(), captures.end());
+            captures.erase(std::unique(captures.begin(), captures.end()), captures.end());
             if (captures.empty()) throw std::runtime_error("no matching compute pipelines found in " + options.warmJournal.string());
             return WarmCaptures(options, argv[0], std::move(captures), started);
         }
