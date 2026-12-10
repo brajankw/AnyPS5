@@ -437,6 +437,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
     const bool resolving = resolvingAhead();
+    if (!resolving && indirectArguments == 0) noteDirectDispatch(address);
     const std::array<ShaderRecompiler::MemoryRegion, 2> memoryRegions{{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
     const auto memory = std::span(memoryRegions).first(snapshot.header.empty() ? 1u : 2u);
 

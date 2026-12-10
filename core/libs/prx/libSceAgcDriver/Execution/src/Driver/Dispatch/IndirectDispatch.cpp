@@ -1,15 +1,20 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/IndirectDispatch.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libc/include/HostThreadLocal.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace AgcDriver::DriverDetail {
 
@@ -30,6 +35,50 @@ const char* IndirectPathName(int path) {
     }
 }
 
+bool EmptyIndirectDispatchSkip() {
+    static const bool enabled = std::getenv("APS5_NO_EMPTY_INDIRECT_DISPATCH_SKIP") == nullptr;
+    return enabled;
+}
+
+constexpr double CheckedDispatchMs = 4.0;
+
+struct CheckedIndirectProgramsStorage {};
+
+std::unordered_map<std::uint64_t, bool>& CheckedIndirectPrograms() {
+    return HostThreadLocal<std::unordered_map<std::uint64_t, bool>, CheckedIndirectProgramsStorage>();
+}
+
+void NoteEmptyIndirectCheck(std::uint64_t program, const std::array<std::uint32_t, 5>& counts, double readMs, double dispatchMs, bool backToGpu) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    static AgcDriver::Mutex checksMutex;
+    static std::unordered_set<std::uint64_t> reported;
+    static std::uint64_t checked = 0, skipped = 0, returned = 0;
+    static double readWaitedMs = 0, dispatchedMs = 0;
+    static auto lastReport = std::chrono::steady_clock::now();
+    const bool skip = dispatchMs < 0;
+    std::lock_guard lock(checksMutex);
+    ++checked;
+    readWaitedMs += readMs;
+    if (skip) ++skipped;
+    else dispatchedMs += dispatchMs;
+    if (backToGpu) ++returned;
+    if (reported.insert(program).second) {
+        char outcome[96];
+        if (skip) std::snprintf(outcome, sizeof(outcome), "skipped");
+        else std::snprintf(outcome, sizeof(outcome), "dispatched in %.1f ms%s", dispatchMs, backToGpu ? ", its next dispatches read their arguments on the GPU" : "");
+        AgcDriver::ProfilePrint_nid_no_patch("[indirect] program 0x%llx arguments %ux%ux%u%s read on the CPU in %.2f ms: %s\n", static_cast<unsigned long long>(program), counts[1], counts[2], counts[3], (counts[4] & 0x20u) != 0 ? " threads" : "", readMs, outcome);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastReport < std::chrono::seconds(10)) return;
+    lastReport = now;
+    AgcDriver::ProfilePrint_nid_no_patch("[indirect] empty dispatch checks (cumulative): %llu read on the CPU (%llu skipped empty, %llu dispatched, %llu back to the GPU-side read), %zu programs; CPU argument reads took %.1f s, the dispatched ones took %.1f s\n", static_cast<unsigned long long>(checked), static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(checked - skipped), static_cast<unsigned long long>(returned), reported.size(), readWaitedMs / 1000, dispatchedMs / 1000);
+}
+
+}
+
+void Driver::noteDirectDispatch(std::uint64_t program) {
+    if (EmptyIndirectDispatchSkip()) CheckedIndirectPrograms().try_emplace(program, false);
 }
 
 void Driver::countIndirect(int path, double readMs) {
@@ -156,7 +205,40 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
     }
 
     const std::array<std::uint32_t, 5> unresolved{0xc0031500u, 0, 0, 0, initiator};
+    if (!EmptyIndirectDispatchSkip()) {
+        dispatch(queue, unresolved, submission, arguments);
+        return IndirectDispatchResult::DispatchPath;
+    }
+    const auto program = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
+    auto& checking = CheckedIndirectPrograms();
+    const auto known = checking.find(program);
+    const bool check = known == checking.end() || known->second;
+    if (check && resolvingAhead()) return IndirectDispatchResult::DispatchPath;
+    std::array<std::uint32_t, 5> counts{};
+    double readMs = 0;
+    if (check) {
+        if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Indirect, 0x16, "dispatch_arguments");
+        const auto readStart = std::chrono::steady_clock::now();
+        counts = readDispatchArguments(submission.queue, arguments, initiator);
+        readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
+        if (counts[1] == 0 || counts[2] == 0 || counts[3] == 0) {
+            checking[program] = true;
+            auto& parked = resolvedAhead();
+            parked.erase(currentPacketOffset());
+            pendingDispatchPhases().outcome = DispatchOutcome::Skipped;
+            if (parked.empty()) gateOpened() = true;
+            NoteEmptyIndirectCheck(program, counts, readMs, -1, false);
+            return IndirectDispatchResult::SkippedEmpty;
+        }
+        stopOverLimit(queue, counts, arguments, submission);
+    }
+    const auto start = std::chrono::steady_clock::now();
     dispatch(queue, unresolved, submission, arguments);
+    if (resolvingAhead()) return IndirectDispatchResult::DispatchPath;
+    const auto dispatchMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const bool expensive = dispatchMs >= CheckedDispatchMs;
+    checking[program] = expensive;
+    if (check) NoteEmptyIndirectCheck(program, counts, readMs, dispatchMs, !expensive);
     return IndirectDispatchResult::DispatchPath;
 }
 
