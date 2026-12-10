@@ -40,6 +40,11 @@ bool EmptyIndirectDispatchSkip() {
     return enabled;
 }
 
+bool CheckedIndirectPrebuild() {
+    static const bool enabled = std::getenv("APS5_NO_CHECKED_INDIRECT_PREBUILD") == nullptr;
+    return enabled;
+}
+
 constexpr double CheckedDispatchMs = 4.0;
 
 struct CheckedIndirectProgramsStorage {};
@@ -214,7 +219,7 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
     const auto known = checking.find(program);
     const bool check = known == checking.end() || known->second;
     if (resolvingAhead()) {
-        if (!check || prebuildingAhead()) dispatch(queue, unresolved, submission, arguments);
+        if (!check || (prebuildingAhead() && CheckedIndirectPrebuild())) dispatch(queue, unresolved, submission, arguments);
         return IndirectDispatchResult::DispatchPath;
     }
     std::array<std::uint32_t, 5> counts{};

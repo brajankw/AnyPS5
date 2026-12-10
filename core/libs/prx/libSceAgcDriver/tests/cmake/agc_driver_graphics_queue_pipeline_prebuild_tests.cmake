@@ -31,10 +31,13 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_indirect PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77)
     add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_indirect_off COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests indirect)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_indirect_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD=1" SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_indirect_checked_off COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests indirect)
+    set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_indirect_checked_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_CHECKED_INDIRECT_PREBUILD=1" SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(
             agc_driver_graphics_queue_pipeline_prebuild_indirect
             agc_driver_graphics_queue_pipeline_prebuild_indirect_off
+            agc_driver_graphics_queue_pipeline_prebuild_indirect_checked_off
             agc_driver_graphics_queue_pipeline_prebuild_off
             agc_driver_graphics_queue_pipeline_prebuild_rendering_wait
             agc_driver_graphics_queue_pipeline_prebuild_rendering_wait_off

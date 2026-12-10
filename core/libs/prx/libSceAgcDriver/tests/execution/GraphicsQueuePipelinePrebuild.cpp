@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
             output = std::make_shared<ReadyOutput>(eopFlip);
             AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
         }
-        const bool prebuild = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr;
+        const bool prebuild = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr && !(indirect && std::getenv("APS5_NO_CHECKED_INDIRECT_PREBUILD") != nullptr);
         Prepare(Slots[2], 0x9abcu);
         std::vector<std::uint32_t> warm;
         DispatchSlot(warm, Slots[2], ReaderCode.data());
