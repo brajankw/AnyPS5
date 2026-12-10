@@ -130,6 +130,7 @@ void WriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target
 }
 
 alignas(256) volatile std::uint32_t Gate = 0;
+alignas(256) volatile std::uint32_t CondValue = 1;
 
 void Prepare(Slot& slot, std::uint32_t value) {
     slot.value[0] = value;
@@ -236,7 +237,8 @@ int main(int argc, char** argv) {
         const bool registerList = argc == 2 && std::string_view(argv[1]) == "register-list";
         const bool reused = argc == 2 && std::string_view(argv[1]) == "reused-address";
         const bool prepared = argc == 2 && std::string_view(argv[1]) == "prepared";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared, "unknown prebuild fixture mode");
+        const bool condExec = argc == 2 && std::string_view(argv[1]) == "cond-exec";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -277,7 +279,14 @@ int main(int argc, char** argv) {
         }
         DispatchSlot(words, Slots[0], ReaderCode.data());
         words.insert(words.end(), {0xc0053c00u, 0x13u, Low(&Gate), High(&Gate), 1u, 0xffffffffu, 0x19u});
-        DispatchSlot(words, Slots[1], reused ? ReusedCode.data() : NewReaderCode.data(), registerList, prepared ? 0x0041u : 0x8041u);
+        if (condExec) {
+            std::vector<std::uint32_t> guarded;
+            DispatchSlot(guarded, Slots[1], NewReaderCode.data());
+            words.insert(words.end(), {0xc0032200u, Low(&CondValue), High(&CondValue), 0u, static_cast<std::uint32_t>(guarded.size())});
+            words.insert(words.end(), guarded.begin(), guarded.end());
+        } else {
+            DispatchSlot(words, Slots[1], reused ? ReusedCode.data() : NewReaderCode.data(), registerList, prepared ? 0x0041u : 0x8041u);
+        }
         if (refused) Slots[1].outputDescriptor[3] = 0xffffffffu;
         const auto before = VulkanDevice::ComputePipelineCounts();
         const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix();

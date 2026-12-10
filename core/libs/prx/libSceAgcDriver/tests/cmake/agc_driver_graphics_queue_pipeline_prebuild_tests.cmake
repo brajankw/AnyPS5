@@ -23,6 +23,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_prepared_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD=1" SKIP_RETURN_CODE 77)
     add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_warmed_root COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests warmed-root)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_warmed_root PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_cond_exec COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests cond-exec)
+    set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_cond_exec PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_cond_exec_off COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests cond-exec)
+    set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_cond_exec_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD=1" SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(
             agc_driver_graphics_queue_pipeline_prebuild_off
@@ -37,6 +41,8 @@ if(BUILD_TESTING)
             agc_driver_graphics_queue_pipeline_prebuild_prepared
             agc_driver_graphics_queue_pipeline_prebuild_prepared_off
             agc_driver_graphics_queue_pipeline_prebuild_warmed_root
+            agc_driver_graphics_queue_pipeline_prebuild_cond_exec
+            agc_driver_graphics_queue_pipeline_prebuild_cond_exec_off
             PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
