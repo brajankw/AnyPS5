@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -267,6 +268,10 @@ extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {
 
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
     AgcDriver::DriverDetail::Driver::Get().SetAheadAdoptHook(hook);
+}
+
+extern "C" void AgcDriverSetAheadModuleHook_nid_postfix(void (*hook)()) {
+    AgcDriver::DriverDetail::SetAheadModuleHook(hook);
 }
 
 extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {

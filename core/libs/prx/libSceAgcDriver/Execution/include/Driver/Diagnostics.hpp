@@ -65,6 +65,14 @@ void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const
 void NoteAheadPrebuildSkipped(std::size_t packetOffset);
 void ForgetAheadPrebuildRequests();
 
+constexpr std::size_t MaxAheadModules = 32;
+constexpr std::chrono::milliseconds AheadWalkBudget{50};
+std::size_t AheadModulesInFlight();
+bool BeginAheadModule();
+void EndAheadModule();
+void SetAheadModuleHook(void (*hook)());
+void RunAheadModuleHook();
+
 enum class ComputeVariantInputKind : std::uint32_t { Dispatch, User, Buffer, Image, Sampler, Specialization, Table };
 enum class ComputeVariantDispatchInput : std::uint32_t { Initiator, Resource1, Resource2, Wave, PartialX, PartialY, PartialZ, WindowSelects, GroupLayout, Tables, NullRootReads, SrtPoison, UniformFill };
 

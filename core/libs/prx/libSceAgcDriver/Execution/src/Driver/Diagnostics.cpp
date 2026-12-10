@@ -249,6 +249,37 @@ void ForgetAheadPrebuildRequests() {
     requests.clear();
 }
 
+namespace {
+
+std::atomic<std::size_t> aheadModules{0};
+std::atomic<void (*)()> aheadModuleHook{nullptr};
+
+}
+
+std::size_t AheadModulesInFlight() {
+    return aheadModules.load(std::memory_order_acquire);
+}
+
+bool BeginAheadModule() {
+    auto current = aheadModules.load(std::memory_order_relaxed);
+    while (current < MaxAheadModules) {
+        if (aheadModules.compare_exchange_weak(current, current + 1u, std::memory_order_acq_rel)) return true;
+    }
+    return false;
+}
+
+void EndAheadModule() {
+    aheadModules.fetch_sub(1u, std::memory_order_acq_rel);
+}
+
+void SetAheadModuleHook(void (*hook)()) {
+    aheadModuleHook.store(hook, std::memory_order_release);
+}
+
+void RunAheadModuleHook() {
+    if (const auto hook = aheadModuleHook.load(std::memory_order_acquire)) hook();
+}
+
 std::uint32_t ComputeVariantInputId(ComputeVariantInputKind kind, std::uint32_t index, std::uint32_t word) {
     if (kind == ComputeVariantInputKind::Specialization) return (static_cast<std::uint32_t>(kind) << 28u) | (index & 0x0fffffffu);
     return (static_cast<std::uint32_t>(kind) << 28u) | ((index & 0xfffffu) << 8u) | (word & 0xffu);

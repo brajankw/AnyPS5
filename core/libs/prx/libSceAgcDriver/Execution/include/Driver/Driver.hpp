@@ -431,7 +431,8 @@ private:
     };
     struct GroupCaptureStats {
         std::uint64_t runs = 0, resolved = 0, resolvedHits = 0, adopted = 0, addressMismatches = 0, keyMismatches = 0, memoryMismatches = 0, failures = 0, stale = 0, labelOverlaps = 0, writtenBefore = 0, unknownWrites = 0, deviceRejects = 0, argumentMismatches = 0;
-        double resolveMs = 0, resolveMaxMs = 0, ageMs = 0, ageMaxMs = 0;
+        std::uint64_t handedOff = 0, modulesFull = 0, budgetStops = 0;
+        double resolveMs = 0, resolveMaxMs = 0, ageMs = 0, ageMaxMs = 0, prepareMs = 0, captureMs = 0, materializeMs = 0;
         std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
     };
     static std::map<std::size_t, ResolvedDispatch>& resolvedAhead();

@@ -53,6 +53,18 @@ struct Slot {
 };
 
 std::array<Slot, 4> Slots;
+std::atomic<unsigned> ModulesEntered{0};
+std::atomic<bool> ModulesReleased{false};
+
+void HoldModule() {
+    ModulesEntered.fetch_add(1, std::memory_order_acq_rel);
+    ModulesReleased.wait(false, std::memory_order_acquire);
+}
+
+void ReleaseModules() {
+    ModulesReleased.store(true, std::memory_order_release);
+    ModulesReleased.notify_all();
+}
 std::atomic<unsigned> RenderingWaits{0};
 std::atomic<unsigned> FlipCalls{0};
 std::atomic<bool> FlipProceed{false};
@@ -249,7 +261,8 @@ int main(int argc, char** argv) {
         const bool prepared = argc == 2 && std::string_view(argv[1]) == "prepared";
         const bool condExec = argc == 2 && std::string_view(argv[1]) == "cond-exec";
         const bool indirect = argc == 2 && std::string_view(argv[1]) == "indirect";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect, "unknown prebuild fixture mode");
+        const bool moduleHook = argc == 2 && std::string_view(argv[1]) == "module-hook";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect || moduleHook, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -303,8 +316,17 @@ int main(int argc, char** argv) {
         if (refused) Slots[1].outputDescriptor[3] = 0xffffffffu;
         const auto before = VulkanDevice::ComputePipelineCounts();
         const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix();
+        if (moduleHook) AgcDriverSetAheadModuleHook_nid_postfix(&HoldModule);
         Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "the graphics queue submit failed");
+        if (moduleHook) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (ModulesEntered.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(ModulesEntered.load(std::memory_order_acquire) != 0, "queue 0's walk ahead made no module on a prebuild thread");
+            WaitDone(Slots[0], "the dispatch before the wait waited for a module the walk ahead was making on a prebuild thread");
+            Require(!ModulesReleased.load(std::memory_order_acquire), "the modules were released before the dispatch before the wait ran");
+            ReleaseModules();
+        }
         if (eopFlip) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             while (FlipCalls.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline) {
@@ -401,6 +423,7 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         ReleaseFlip();
+        ReleaseModules();
         Gate = 1;
         try {
             AgcDriverShutdown_nid_postfix();

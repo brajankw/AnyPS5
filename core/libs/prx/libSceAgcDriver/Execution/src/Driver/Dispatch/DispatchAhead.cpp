@@ -353,7 +353,11 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     break;
                 }
                 cursor = next;
-                if (++prebuiltDispatches >= MaxPrebuildDispatchesPerWalk) break;
+                if (++prebuiltDispatches >= MaxPrebuildDispatchesPerWalk || AheadModulesInFlight() >= MaxAheadModules) break;
+                if (std::chrono::steady_clock::now() - begin >= AheadWalkBudget) {
+                    ++stats.budgetStops;
+                    break;
+                }
                 continue;
             }
             if (opcode == 0x16) {
@@ -471,10 +475,11 @@ void Driver::reportGroupCapture(std::uint32_t queue) {
     auto& stats = groupCaptureStats();
     const auto now = std::chrono::steady_clock::now();
     if (now - stats.reported < std::chrono::seconds(10)) return;
-    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] queue 0x%x (10 s): %llu runs resolved %llu dispatches (%llu cache hits) in %.1f ms (max %.2f ms); %llu adopted %.2f ms after the resolve on average, max %.2f ms; mismatches: address %llu key %llu memory %llu; %llu resolve failures, %llu stale, %llu label overlaps, %llu read an earlier dispatch's output, %llu stopped at unknown writes, %llu rejected by the device, %llu dropped because the argument re-read differed\n",
+    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] queue 0x%x (10 s): %llu runs resolved %llu dispatches (%llu cache hits) in %.1f ms (max %.2f ms); %llu adopted %.2f ms after the resolve on average, max %.2f ms; mismatches: address %llu key %llu memory %llu; %llu resolve failures, %llu stale, %llu label overlaps, %llu read an earlier dispatch's output, %llu stopped at unknown writes, %llu rejected by the device, %llu dropped because the argument re-read differed; on this thread %.1f ms preparing programs, %.1f ms capturing, %.1f ms making modules; %llu modules handed to the prebuild pool, %llu dispatches left because %zu modules were already being made, %llu walks stopped after %lld ms\n",
                                          queue, static_cast<unsigned long long>(stats.runs), static_cast<unsigned long long>(stats.resolved), static_cast<unsigned long long>(stats.resolvedHits), stats.resolveMs, stats.resolveMaxMs,
                                          static_cast<unsigned long long>(stats.adopted), stats.adopted != 0 ? stats.ageMs / static_cast<double>(stats.adopted) : 0.0, stats.ageMaxMs, static_cast<unsigned long long>(stats.addressMismatches), static_cast<unsigned long long>(stats.keyMismatches), static_cast<unsigned long long>(stats.memoryMismatches),
-                                         static_cast<unsigned long long>(stats.failures), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.labelOverlaps), static_cast<unsigned long long>(stats.writtenBefore), static_cast<unsigned long long>(stats.unknownWrites), static_cast<unsigned long long>(stats.deviceRejects), static_cast<unsigned long long>(stats.argumentMismatches));
+                                         static_cast<unsigned long long>(stats.failures), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.labelOverlaps), static_cast<unsigned long long>(stats.writtenBefore), static_cast<unsigned long long>(stats.unknownWrites), static_cast<unsigned long long>(stats.deviceRejects), static_cast<unsigned long long>(stats.argumentMismatches),
+                                         stats.prepareMs, stats.captureMs, stats.materializeMs, static_cast<unsigned long long>(stats.handedOff), static_cast<unsigned long long>(stats.modulesFull), MaxAheadModules, static_cast<unsigned long long>(stats.budgetStops), static_cast<long long>(AheadWalkBudget.count()));
     stats = GroupCaptureStats{};
     stats.reported = now;
     static std::atomic<std::int64_t> aheadReported{0};

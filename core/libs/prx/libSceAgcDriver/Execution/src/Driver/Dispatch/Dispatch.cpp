@@ -758,15 +758,44 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         require(keepVariant != nullptr && keepVariant->shader == registeredShader, "dispatch cache belongs to another registered shader");
         if (profile) captureMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
     } else if (!fromAhead) {
+        const bool moduleAhead = resolving && prebuildingAhead();
+        if (moduleAhead && !BeginAheadModule()) {
+            ++groupStats.modulesFull;
+            return;
+        }
+        struct AheadModuleSlot {
+            bool held;
+            ~AheadModuleSlot() {
+                if (held) EndAheadModule();
+            }
+        } aheadModule{moduleAhead};
         shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
+        const auto variantInputs = [&] {
+            const auto dispatchInput = [](ComputeVariantDispatchInput input) { return ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(input), 0); };
+            std::vector<ComputeVariantInput> inputs{
+                {dispatchInput(ComputeVariantDispatchInput::Initiator), packet[4]},
+                {dispatchInput(ComputeVariantDispatchInput::Resource1), readRegister(queue.shader, 0x212)},
+                {dispatchInput(ComputeVariantDispatchInput::Resource2), readRegister(queue.shader, 0x213)},
+                {dispatchInput(ComputeVariantDispatchInput::Wave), request.context.waveSize},
+                {dispatchInput(ComputeVariantDispatchInput::PartialX), compute.partialThreads[0]},
+                {dispatchInput(ComputeVariantDispatchInput::PartialY), compute.partialThreads[1]},
+                {dispatchInput(ComputeVariantDispatchInput::PartialZ), compute.partialThreads[2]},
+                {dispatchInput(ComputeVariantDispatchInput::WindowSelects), request.target.windowSelects ? 1u : 0u},
+                {dispatchInput(ComputeVariantDispatchInput::GroupLayout), threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}};
+            for (std::uint32_t index = 0; index < userData.size(); ++index) inputs.push_back({ComputeVariantInputId(ComputeVariantInputKind::User, index, 0), userData[index]});
+            return inputs;
+        };
         try {
             const BackgroundWaitScope backgroundWait;
             const bool deferPreparation = AsyncDrawCompile();
             const bool pauseBuild = !resolving && !deferPreparation && KernelGuestClockPauseEnabled_nid_no_patch();
+            const auto prepareStart = std::chrono::steady_clock::now();
             auto invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
             timing.Mark("prepared_invocation");
+            const auto captureStart = std::chrono::steady_clock::now();
+            if (resolving) groupStats.prepareMs += std::chrono::duration<double, std::milli>(captureStart - prepareStart).count();
 
             const auto waitedBefore = traceCapSync() ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             forgetAtCapture = GuestMemory::ForgetSerial();
@@ -781,6 +810,47 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             phaseTiming.Phase(PhaseCapture);
             if (dumpShaders) static_cast<void>(dumpRequest(address, request));
             const auto started = std::chrono::steady_clock::now();
+            if (resolving) groupStats.captureMs += std::chrono::duration<double, std::milli>(started - captureStart).count();
+            if (moduleAhead) {
+                auto slot = std::make_shared<AheadPrebuildSlot>();
+                const auto owned = std::shared_ptr<const OwnedRecompileRequest>(OwnRecompileRequest(invocation.Request(), captured));
+                const auto rebound = std::make_shared<const ShaderRecompiler::PreparedShaderInvocation>(invocation.Rebound(owned->request));
+                auto inputs = profile ? variantInputs() : std::vector<ComputeVariantInput>{};
+                NoteAheadPrebuildRequest(currentPacketOffset(), address, slot);
+                aheadModule.held = false;
+                try {
+                    SubmitComputePrebuild([localDevice, owned, rebound, capture, shaderMemory, address, slot, inputs = std::move(inputs)]() mutable {
+                        struct Release {
+                            ~Release() { EndAheadModule(); }
+                        } release;
+                        std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+                        bool requested = false;
+                        try {
+                            RunAheadModuleHook();
+                            result = rebound->Materialize(*capture);
+                            if (!inputs.empty() && result->spirv.size() > 100000u) NoteComputeVariant(address, *result, &capture->snapshot, std::move(inputs), true);
+                            const auto limit = MaxComputeSpirvWords();
+                            requested = (limit == 0 || result->spirv.size() <= limit) && !result->windowSelects && localDevice->ComputePipelineAhead(*result) == VulkanDevice::PipelineAhead::Start;
+                        } catch (...) {
+                            result = nullptr;
+                            requested = false;
+                        }
+                        slot->Settle(result, requested);
+                        if (!requested) return;
+                        NoteAheadPrebuild(AheadPrebuild::Requested);
+                        auto outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
+                        try { outcome = localDevice->PrebuildComputePipeline(*result, address); } catch (...) {}
+                        if (outcome == VulkanDevice::ComputePrebuildOutcome::Built) NoteAheadPrebuild(AheadPrebuild::Built);
+                        else if (outcome == VulkanDevice::ComputePrebuildOutcome::Present) NoteAheadPrebuild(AheadPrebuild::Present);
+                        else if (outcome == VulkanDevice::ComputePrebuildOutcome::Failed) NoteAheadPrebuild(AheadPrebuild::Failed);
+                    });
+                } catch (...) {
+                    EndAheadModule();
+                    throw;
+                }
+                ++groupStats.handedOff;
+                return;
+            }
 
 
             timing.Mark("capture_resources");
@@ -810,21 +880,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 compiledResult = materialize();
             }
             timing.Mark("materialize");
-            if (profile && compiledResult->spirv.size() > 100000u) {
-                const auto dispatchInput = [](ComputeVariantDispatchInput input) { return ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(input), 0); };
-                std::vector<ComputeVariantInput> inputs{
-                    {dispatchInput(ComputeVariantDispatchInput::Initiator), packet[4]},
-                    {dispatchInput(ComputeVariantDispatchInput::Resource1), readRegister(queue.shader, 0x212)},
-                    {dispatchInput(ComputeVariantDispatchInput::Resource2), readRegister(queue.shader, 0x213)},
-                    {dispatchInput(ComputeVariantDispatchInput::Wave), request.context.waveSize},
-                    {dispatchInput(ComputeVariantDispatchInput::PartialX), compute.partialThreads[0]},
-                    {dispatchInput(ComputeVariantDispatchInput::PartialY), compute.partialThreads[1]},
-                    {dispatchInput(ComputeVariantDispatchInput::PartialZ), compute.partialThreads[2]},
-                    {dispatchInput(ComputeVariantDispatchInput::WindowSelects), request.target.windowSelects ? 1u : 0u},
-                    {dispatchInput(ComputeVariantDispatchInput::GroupLayout), threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}};
-                for (std::uint32_t index = 0; index < userData.size(); ++index) inputs.push_back({ComputeVariantInputId(ComputeVariantInputKind::User, index, 0), userData[index]});
-                NoteComputeVariant(address, *compiledResult, capture != nullptr ? &capture->snapshot : nullptr, std::move(inputs), resolving);
-            }
+            if (resolving) groupStats.materializeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            if (profile && compiledResult->spirv.size() > 100000u) NoteComputeVariant(address, *compiledResult, capture != nullptr ? &capture->snapshot : nullptr, variantInputs(), resolving);
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
