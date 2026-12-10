@@ -569,6 +569,21 @@ std::uint32_t ComputeHelperSlotLimit(std::uint32_t configuredJobs, std::size_t s
     return std::clamp(byMemory, 1u, maxJobs);
 }
 
+std::string ComputeVariantText(const ShaderRecompiler::RecompileResult& shader) {
+    const auto identity = Graphics::DescribedPipelineIdentity(shader);
+    std::uint64_t value = identity.high;
+    if (identity.Empty()) {
+        value = 0xcbf29ce484222325ull;
+        for (const auto word : shader.spirv.Words()) {
+            value ^= word;
+            value *= 0x100000001b3ull;
+        }
+    }
+    char text[24];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return text;
+}
+
 std::filesystem::path ComputeCompileHelperErrorPath(const std::filesystem::path& cacheOutPath) {
     auto path = cacheOutPath;
     path += ".err";
@@ -8018,7 +8033,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
         }
     }
-    if (!probe && profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
+    const std::string variantText = profile && shader.spirv.size() > 100000 ? ComputeVariantText(shader) : std::string{};
+    if (!probe && profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx, variant %s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), variantText.c_str());
     if (!probe && Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);
     const auto createPipelines = state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
     const auto spirvBytes = shader.spirv.size() * sizeof(std::uint32_t);
@@ -8117,7 +8133,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                 viaHelper = true;
                 state->computePipelinesCompiledByHelper.fetch_add(1, std::memory_order_relaxed);
             } catch (const std::exception& error) {
-                std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): %s; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), error.what());
+                std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words, variant %s): %s; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), ComputeVariantText(shader).c_str(), error.what());
             }
         }
         if (built) PerformanceCounters::CountPipeline();
@@ -8134,7 +8150,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
-    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(shader.spirv.Words())).c_str(), viaHelper ? ", helper" : "");
+    if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s%s, variant %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(shader.spirv.Words())).c_str(), viaHelper ? ", helper" : "", variantText.c_str());
     return objects;
 }
 
@@ -8150,7 +8166,8 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const bool reported = profile && shader.spirv.size() > 100000;
     const auto start = std::chrono::steady_clock::now();
-    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), base[0], base[1], base[2], storePages ? ", store pages" : "");
+    const std::string variantText = reported ? ComputeVariantText(shader) : std::string{};
+    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, variant %s, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), variantText.c_str(), base[0], base[1], base[2], storePages ? ", store pages" : "");
     VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
@@ -8164,7 +8181,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     state->computePipelinesCreated.fetch_add(1, std::memory_order_relaxed);
     if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
-    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(shader.spirv.Words())).c_str());
+    if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (variant %s, workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), variantText.c_str(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(shader.spirv.Words())).c_str());
     objects.splitPipelines.emplace(key, pipeline);
     return pipeline;
 }
