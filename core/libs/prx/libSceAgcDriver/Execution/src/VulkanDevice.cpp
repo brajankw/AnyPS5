@@ -3860,10 +3860,8 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const 
         if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return Present;
     }
     const auto bytes = shader.spirv.size() * sizeof(std::uint32_t);
-    const bool helperEligible = !state->computeCompileHelper.empty() && state->probeCompiles && shader.spirv.size() >= state->computeCompileHelperMinWords;
-    std::optional<CompileBudget::Hold> hold;
-    if (!helperEligible) hold.emplace(BackgroundCompileBudget(), bytes, stop);
-    if (hold && !hold->Admitted()) return Cancelled;
+    const CompileBudget::Hold hold(BackgroundCompileBudget(), bytes, stop);
+    if (!hold.Admitted()) return Cancelled;
     const auto context = graphicsContext();
     const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), bytes, stop);
     if (stop.stop_requested()) return Cancelled;
@@ -4005,8 +4003,7 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
                     return probed;
                 }
             }
-            const bool helperEligible = !state->computeCompileHelper.empty() && state->probeCompiles && shader.spirv.size() >= state->computeCompileHelperMinWords;
-            if (!helperEligible) hold.emplace(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+            hold.emplace(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
             admission.emplace(PipelineCompileMemory(), shader.spirv.size() * sizeof(std::uint32_t), std::stop_token{}, false, roomAtUse);
             if (const auto outcome = existing()) {
                 settle(false);
@@ -7915,6 +7912,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                 std::string helperError;
                 bool ran = false;
                 {
+                    const CompileBudget::Idle budget;
                     HelperSlot slot(state->computeHelperMutex, state->computeHelperReady, state->computeHelperActive, state->computeCompileHelperJobs);
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
                         ran = RunComputeCompileHelper(state->computeCompileHelper, capturePath, cacheOutPath, helperError);

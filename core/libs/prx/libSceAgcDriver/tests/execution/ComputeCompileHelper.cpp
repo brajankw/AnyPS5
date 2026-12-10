@@ -1,4 +1,5 @@
 #include "VulkanTestDevice.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "Recompiler.hpp"
@@ -64,6 +65,10 @@ int main() {
         device->Dispatch(compiled, 1u, 1u, 1u, snapshots, request.shader.codeAddress);
         device->WaitIdle();
         Require(Output[0] == salt && Output[1] == 0x55667788u && Output[2] == 0x99aabbccu, "compute dispatch output did not match expected values");
+        WriterCode[4] = salt ^ 0x01000000u;
+        const auto background = ShaderRecompiler::Recompile(request);
+        Require(device->PrebuildComputePipeline(background, request.shader.codeAddress) == AgcDriver::VulkanDevice::ComputePrebuildOutcome::Built, "the background build was not built");
+        Require(AgcDriver::BackgroundCompileBudget().PeakBuilds() >= 1u, "a background build of a helper-eligible program did not take the background compile budget");
         const bool helperConfigured = std::getenv("APS5_COMPUTE_COMPILE_HELPER") != nullptr && std::getenv("APS5_COMPUTE_COMPILE_HELPER")[0] != '\0';
         const auto helperCount = device->ComputePipelinesCompiledByHelper();
         if (helperConfigured) {
