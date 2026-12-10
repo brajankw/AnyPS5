@@ -498,7 +498,7 @@ ShaderRecompiler::RecompileResult CompileReserveTest(AgcDriver::VulkanDevice& de
     AgcDriver::DriverDetail::CloseRegistrationPreparation();
     Require(!device.HasComputePipeline(waiting), "a build ahead was built although host memory refused it");
     AgcDriver::Graphics::FlushPipelineJournal();
-    Require(AgcDriver::Graphics::PipelineJournalTotals().recordedCompute == recordedBefore + 1, "a compute pipeline whose build ahead waited for host memory was not recorded in the journal once (" + std::to_string(AgcDriver::Graphics::PipelineJournalTotals().recordedCompute - recordedBefore) + " records)");
+    Require(AgcDriver::Graphics::PipelineJournalTotals().recordedCompute == recordedBefore, "a compute pipeline whose build ahead waited for host memory and that no dispatch built was recorded in the journal (" + std::to_string(AgcDriver::Graphics::PipelineJournalTotals().recordedCompute - recordedBefore) + " records)");
     return shader;
 }
 
@@ -1793,7 +1793,7 @@ int main(int argc, char** argv) {
             Require(replayDevice != nullptr, "the replay device could not be opened");
             replayDevice->WaitForPipelineJournalReplay();
             const auto after = Snapshot().journal;
-            Require(after.replayMemoryRefused == before.replayMemoryRefused + 2, "the journal did not hold both the pipeline built at use and the one whose build ahead waited for host memory (" + std::to_string(after.replayMemoryRefused - before.replayMemoryRefused) + " replays refused)");
+            Require(after.replayMemoryRefused == before.replayMemoryRefused + 1, "the journal did not hold exactly the pipeline built at use, without the one whose build ahead only waited for host memory (" + std::to_string(after.replayMemoryRefused - before.replayMemoryRefused) + " replays refused)");
             Require(after.replayPresent == before.replayPresent && after.replayedCompute == before.replayedCompute, "the refused replay counted as present or built");
             if (replayDevice->ProbesPipelineCompiles()) {
                 Require(replayDevice->ComputePipelineAhead(built) == AgcDriver::VulkanDevice::PipelineAhead::Start, "the replay device did not hand out the refused pipeline for a build ahead");
