@@ -569,7 +569,49 @@ std::uint32_t ComputeHelperSlotLimit(std::uint32_t configuredJobs, std::size_t s
     return std::clamp(byMemory, 1u, maxJobs);
 }
 
+std::filesystem::path ComputeCompileHelperErrorPath(const std::filesystem::path& cacheOutPath) {
+    auto path = cacheOutPath;
+    path += ".err";
+    return path;
+}
+
+std::string ComputeCompileHelperStderr(const std::filesystem::path& path) {
+    constexpr std::uintmax_t Limit = 2048;
+    std::error_code sizeError;
+    const auto size = std::filesystem::file_size(path, sizeError);
+    if (sizeError || size == 0) return {};
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    const auto start = size > Limit ? size - Limit : 0;
+    stream.seekg(static_cast<std::streamoff>(start));
+    std::string text(static_cast<std::size_t>(size - start), '\0');
+    stream.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(stream.gcount()));
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
+    std::string line;
+    line.reserve(text.size());
+    for (const char ch : text) {
+        if (ch == '\r') continue;
+        if (ch == '\n') line += " | ";
+        else line.push_back(ch);
+    }
+    return start != 0 ? "..." + line : line;
+}
+
+std::string WithComputeCompileHelperStderr(std::string error, const std::filesystem::path& path) {
+    const auto text = ComputeCompileHelperStderr(path);
+    if (!text.empty()) error += "; helper stderr: " + text;
+    return error;
+}
+
+std::string HexCode(std::uint64_t value) {
+    char text[24];
+    std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(value));
+    return text;
+}
+
 bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error) {
+    const auto errorPath = ComputeCompileHelperErrorPath(cacheOutPath);
 #ifdef _WIN32
     const auto quote = [](const std::wstring& value) {
         std::wstring out(1, L'"');
@@ -602,17 +644,20 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     security.nLength = sizeof(security);
     security.bInheritHandle = TRUE;
     HANDLE nullOut = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE errorOut = CreateFileW(errorPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
-    if (nullOut != INVALID_HANDLE_VALUE) {
+    const bool redirect = nullOut != INVALID_HANDLE_VALUE || errorOut != INVALID_HANDLE_VALUE;
+    if (redirect) {
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        startup.hStdOutput = nullOut;
-        startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        startup.hStdOutput = nullOut != INVALID_HANDLE_VALUE ? nullOut : GetStdHandle(STD_OUTPUT_HANDLE);
+        startup.hStdError = errorOut != INVALID_HANDLE_VALUE ? errorOut : GetStdHandle(STD_ERROR_HANDLE);
     }
     PROCESS_INFORMATION process{};
-    const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, nullOut != INVALID_HANDLE_VALUE ? TRUE : FALSE, CREATE_NO_WINDOW | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup, &process);
+    const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, redirect ? TRUE : FALSE, CREATE_NO_WINDOW | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup, &process);
     if (nullOut != INVALID_HANDLE_VALUE) CloseHandle(nullOut);
+    if (errorOut != INVALID_HANDLE_VALUE) CloseHandle(errorOut);
     if (!started) {
         error = "CreateProcessW failed with error " + std::to_string(GetLastError());
         return false;
@@ -627,15 +672,16 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     if (!finished) {
-        error = "helper did not finish in " + std::to_string(ComputeCompileHelperTimeout.count()) + " s and was stopped";
+        error = WithComputeCompileHelperStderr("helper did not finish in " + std::to_string(ComputeCompileHelperTimeout.count()) + " s and was stopped (exit code " + HexCode(exitCode) + ")", errorPath);
         return false;
     }
     if (exitCode != 0) {
-        error = "helper exited with code " + std::to_string(exitCode);
+        error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(exitCode), errorPath);
         return false;
     }
     return true;
 #else
+    const std::string errorStr = errorPath.string();
     const pid_t child = fork();
     if (child < 0) {
         error = "fork failed";
@@ -648,6 +694,11 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         if (devNull >= 0) {
             dup2(devNull, STDOUT_FILENO);
             close(devNull);
+        }
+        const int errorOut = open(errorStr.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (errorOut >= 0) {
+            dup2(errorOut, STDERR_FILENO);
+            close(errorOut);
         }
         std::string helperStr = helper.string();
         std::string captureStr = capturePath.string();
@@ -671,13 +722,17 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         if (std::chrono::steady_clock::now() >= deadline) {
             kill(child, SIGKILL);
             while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-            error = "helper did not finish in " + std::to_string(ComputeCompileHelperTimeout.count()) + " s and was stopped";
+            error = WithComputeCompileHelperStderr("helper did not finish in " + std::to_string(ComputeCompileHelperTimeout.count()) + " s and was stopped (wait status " + HexCode(static_cast<unsigned>(status)) + ")", errorPath);
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    if (WIFSIGNALED(status)) {
+        error = WithComputeCompileHelperStderr("helper was stopped by signal " + std::to_string(WTERMSIG(status)) + " (wait status " + HexCode(static_cast<unsigned>(status)) + ")", errorPath);
+        return false;
+    }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        error = "helper exited with status " + std::to_string(status);
+        error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(static_cast<unsigned>(WIFEXITED(status) ? WEXITSTATUS(status) : status)), errorPath);
         return false;
     }
     return true;
@@ -3931,6 +3986,10 @@ std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
 
 std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
+}
+
+bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error) {
+    return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error);
 }
 
 Graphics::ComputePipelineReplayStatus VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token stop) {
@@ -7991,12 +8050,14 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                 struct TempFiles {
                     std::filesystem::path captureFile;
                     std::filesystem::path cacheFile;
+                    std::filesystem::path errorFile;
                     ~TempFiles() {
                         std::error_code ignored;
                         std::filesystem::remove(captureFile, ignored);
                         std::filesystem::remove(cacheFile, ignored);
+                        std::filesystem::remove(errorFile, ignored);
                     }
-                } tempFiles{capturePath, cacheOutPath};
+                } tempFiles{capturePath, cacheOutPath, ComputeCompileHelperErrorPath(cacheOutPath)};
                 const auto encoded = capture.Encode();
                 std::ofstream captureStream(capturePath, std::ios::binary | std::ios::trunc);
                 captureStream.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));

@@ -6,8 +6,11 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <span>
 #include <stdexcept>
@@ -32,10 +35,40 @@ std::uint32_t High(const void* pointer) {
     return static_cast<std::uint32_t>(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer)) >> 32u);
 }
 
+constexpr const char* FailingHelperMessage = "compute compile helper test: the helper failed on purpose";
+constexpr int FailingHelperCode = 0x2a;
+
+int FailAsHelper() {
+    std::fprintf(stderr, "%s\n", FailingHelperMessage);
+    return FailingHelperCode;
 }
 
-int main() {
+int CheckFailingHelperReason(const char* self) {
+    const auto helper = std::filesystem::absolute(self);
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-stderr-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    const auto cacheOut = directory / "capture.vkcache";
+    std::ofstream(capture, std::ios::binary) << "capture";
+    std::string error;
+    const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, cacheOut, error);
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(!ran, "a helper that exited with code 0x2a was reported as finished");
+    Require(error.find("code 0x2a") != std::string::npos, "the helper failure does not name exit code 0x2a: " + error);
+    Require(error.find(FailingHelperMessage) != std::string::npos, "the helper failure does not carry the helper's stderr: " + error);
+    std::cout << "compute compile helper failure reason: " << error << '\n';
+    return 0;
+}
+
+}
+
+int main(int argc, char** argv) {
+    for (int index = 1; index < argc; ++index) {
+        if (std::strcmp(argv[index], "--cache-out") == 0) return FailAsHelper();
+    }
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--failing-helper") == 0) return CheckFailingHelperReason(argv[0]);
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
