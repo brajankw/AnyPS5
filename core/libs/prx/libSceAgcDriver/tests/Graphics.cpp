@@ -11217,13 +11217,12 @@ void pipelineLibraryCompileMemoryTests() {
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
     const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
     Require(Pipeline::Prebuild(context, State{}, VertexInputLayout{}, resources, shaders), "graphics pipeline library prebuild was skipped");
-    const auto largestPart = std::max(vertex.spirv.size(), fragment.spirv.size()) * sizeof(std::uint32_t);
-    headroom = CompileMemory::BuildBytes + CompileMemory::EstimateHostBytes(largestPart) - 1;
-    Require(!CompileMemory::Background(memory, 0).Admitted(), "background compilation did not leave room for the largest shader library part");
+    headroom = 2 * CompileMemory::EstimateHostBytes(0) - 1;
+    Require(!CompileMemory::Background(memory, 0).Admitted(), "background compilation after a library prebuild did not leave room for one like it at use");
     ++headroom;
     {
         const CompileMemory::Background admission(memory, 0);
-        Require(admission.Admitted(), "background compilation was refused with room for the largest shader library part");
+        Require(admission.Admitted(), "background compilation after a library prebuild was refused with room for itself and one like it at use");
     }
     ClearPipelineLibraries(context.device);
     Require(mock.live == 0, "pipeline library compile memory test leaked Vulkan objects");
