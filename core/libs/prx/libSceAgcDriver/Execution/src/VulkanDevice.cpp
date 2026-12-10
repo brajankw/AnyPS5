@@ -4071,6 +4071,24 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs) {
+    runs = 0;
+    std::string first;
+    for (;;) {
+        ++runs;
+        std::error_code ignored;
+        std::filesystem::remove(cacheOutPath, ignored);
+        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error)) return true;
+        const bool silent = error.starts_with("helper exited with code ") && error.find("compute pipeline replay:") == std::string::npos;
+        if (runs >= 2 || !silent) {
+            if (!first.empty()) error = "the helper failed twice: " + error + "; the first run: " + first;
+            return false;
+        }
+        first = error;
+        std::fprintf(stderr, "[compute-helper] %s; the helper said nothing of its own, so it runs once more before the build falls back to an in-process compile\n", error.c_str());
+    }
+}
+
 bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error) {
     return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error);
 }
@@ -8171,7 +8189,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     const auto words = shader.spirv.size();
                     const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, words] { return ComputeHelperSlotLimit(configuredJobs, words); });
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
-                        ran = RunComputeCompileHelper(state->computeCompileHelper, capturePath, cacheOutPath, helperError);
+                        unsigned runs = 0;
+                        ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs);
                         return VK_SUCCESS;
                     }));
                 }

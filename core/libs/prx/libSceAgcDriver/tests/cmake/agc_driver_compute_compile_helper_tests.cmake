@@ -13,8 +13,10 @@ if(BUILD_TESTING)
         SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_compute_compile_helper_failure_reason COMMAND agc_driver_compute_compile_helper_tests --failing-helper)
     set_tests_properties(agc_driver_compute_compile_helper_failure_reason PROPERTIES TIMEOUT 60)
+    add_test(NAME agc_driver_compute_compile_helper_once_more COMMAND agc_driver_compute_compile_helper_tests --silent-helper)
+    set_tests_properties(agc_driver_compute_compile_helper_once_more PROPERTIES TIMEOUT 60)
     if(WIN32)
-        set_tests_properties(agc_driver_compute_compile_helper agc_driver_compute_compile_helper_auto agc_driver_compute_compile_helper_off agc_driver_compute_compile_helper_failure_reason PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_compute_compile_helper agc_driver_compute_compile_helper_auto agc_driver_compute_compile_helper_off agc_driver_compute_compile_helper_failure_reason agc_driver_compute_compile_helper_once_more PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

@@ -40,7 +40,19 @@ constexpr const char* FailingHelperMessage = "compute compile helper test: the h
 constexpr const char* FailingHelperOutput = "compute compile helper test: a line the helper printed to its standard output";
 constexpr int FailingHelperCode = 0x2a;
 
-int FailAsHelper() {
+int FailAsHelper(const char* capturePath) {
+    std::string mode;
+    std::getline(std::ifstream(capturePath, std::ios::binary), mode);
+    const auto marker = std::filesystem::path(capturePath).string() + ".ran";
+    const bool ranBefore = std::filesystem::exists(marker);
+    std::ofstream(marker, std::ios::binary) << "ran";
+    if (mode == "silent-once") return ranBefore ? 0 : 1;
+    if (mode == "silent") return 1;
+    if (mode == "message-once") {
+        if (ranBefore) return 0;
+        std::fprintf(stderr, "compute pipeline replay: failed on purpose\n");
+        return 1;
+    }
     std::printf("%s\n", FailingHelperOutput);
     std::fflush(stdout);
     std::fprintf(stderr, "%s\n", FailingHelperMessage);
@@ -66,14 +78,39 @@ int CheckFailingHelperReason(const char* self) {
     return 0;
 }
 
+int CheckSilentHelperRunsOnceMore(const char* self) {
+    const auto helper = std::filesystem::absolute(self);
+    const auto run = [&](const char* mode, unsigned& runs, std::string& error) {
+        const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-retry-" + std::string(mode) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(directory);
+        const auto capture = directory / "capture.aps5cp";
+        std::ofstream(capture, std::ios::binary) << mode << '\n';
+        const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs);
+        std::error_code ignored;
+        std::filesystem::remove_all(directory, ignored);
+        return ran;
+    };
+    unsigned runs = 0;
+    std::string error;
+    bool ran = run("silent-once", runs, error);
+    Require(ran && runs == 2, "a helper that exited with code 1 and nothing of its own was not run once more (" + std::to_string(runs) + " runs): " + error);
+    ran = run("silent", runs, error);
+    Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
+    ran = run("message-once", runs, error);
+    Require(!ran && runs == 1, "a helper that printed its own error was run once more (" + std::to_string(runs) + " runs): " + error);
+    std::cout << "compute compile helper runs once more after a silent exit\n";
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     for (int index = 1; index < argc; ++index) {
-        if (std::strcmp(argv[index], "--cache-out") == 0) return FailAsHelper();
+        if (std::strcmp(argv[index], "--cache-out") == 0) return FailAsHelper(argv[1]);
     }
     try {
         if (argc == 2 && std::strcmp(argv[1], "--failing-helper") == 0) return CheckFailingHelperReason(argv[0]);
+        if (argc == 2 && std::strcmp(argv[1], "--silent-helper") == 0) return CheckSilentHelperRunsOnceMore(argv[0]);
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
