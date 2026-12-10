@@ -228,13 +228,14 @@ public:
             admitted = true;
             ++memory.background;
             memory.backgroundBytes += bytes;
+            charged = bytes;
             current = this;
         }
 
         ~Background() {
             if (!admitted) return;
             current = outer;
-            memory.leave(memory.background, memory.backgroundBytes, bytes);
+            memory.leave(memory.background, memory.backgroundBytes, charged);
         }
 
         Background(const Background&) = delete;
@@ -249,6 +250,7 @@ public:
         friend class Idle;
         CompileMemory& memory;
         std::uint64_t bytes;
+        std::uint64_t charged = 0;
         Background* outer;
         bool admitted = false;
         std::uint64_t needed = 0;
@@ -258,14 +260,14 @@ public:
     class Idle {
     public:
         Idle() : held(current) {
-            if (held != nullptr) held->memory.leave(held->memory.background, held->memory.backgroundBytes, held->bytes);
+            if (held != nullptr) held->memory.leave(held->memory.background, held->memory.backgroundBytes, held->charged);
         }
 
         ~Idle() {
             if (held == nullptr) return;
             std::lock_guard lock(held->memory.mutex);
             ++held->memory.background;
-            held->memory.backgroundBytes += held->bytes;
+            held->memory.backgroundBytes += held->charged;
         }
 
         Idle(const Idle&) = delete;
@@ -287,14 +289,16 @@ public:
         }
         struct Leave {
             CompileMemory& memory;
-            std::uint64_t bytes;
+            ForegroundCharge charge;
             bool retrying = false;
+            Leave(CompileMemory& owner, std::uint64_t bytes) : memory(owner), charge{&owner, bytes, bytes, CompileMemory::foregroundCurrent} { CompileMemory::foregroundCurrent = &charge; }
             ~Leave() {
+                CompileMemory::foregroundCurrent = charge.outer;
                 if (retrying) {
                     std::lock_guard lock(memory.mutex);
                     --memory.retrying;
                 }
-                memory.leave(memory.foreground, memory.foregroundBytes, bytes);
+                memory.leave(memory.foreground, memory.foregroundBytes, charge.charged);
             }
         } leave{*this, bytes};
         const auto result = create();
@@ -308,6 +312,21 @@ public:
             changed.wait_for(lock, RetryDrainTimeout, [&] { return background == 0; });
         }
         return create();
+    }
+
+    void NoteUsed(std::uint64_t used) {
+        const auto adjust = [&](std::uint64_t estimate, std::uint64_t& charged, std::uint64_t& total) {
+            const auto now = estimate - std::min(estimate, used);
+            total = total - charged + now;
+            charged = now;
+        };
+        {
+            std::lock_guard lock(mutex);
+            if (foregroundCurrent != nullptr && foregroundCurrent->memory == this) adjust(foregroundCurrent->bytes, foregroundCurrent->charged, foregroundBytes);
+            else if (current != nullptr && &current->memory == this && current->admitted) adjust(current->bytes, current->charged, backgroundBytes);
+            else return;
+        }
+        changed.notify_all();
     }
 
     std::uint64_t BackgroundInFlight() const {
@@ -345,7 +364,15 @@ private:
         changed.notify_all();
     }
 
+    struct ForegroundCharge {
+        CompileMemory* memory;
+        std::uint64_t bytes;
+        std::uint64_t charged;
+        ForegroundCharge* outer;
+    };
+
     static inline thread_local Background* current = nullptr;
+    static inline thread_local ForegroundCharge* foregroundCurrent = nullptr;
     mutable std::mutex mutex;
     std::condition_variable_any changed;
     Headroom headroom;

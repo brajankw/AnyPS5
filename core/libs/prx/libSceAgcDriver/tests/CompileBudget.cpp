@@ -580,6 +580,35 @@ void CheckBackgroundBesideForegroundLeavesTheReserve() {
     Require(admitted.load(), "a background compile that leaves the reserve once the foreground compile ended was not admitted");
 }
 
+void CheckRunningBuildIsChargedForWhatItHasNotTaken() {
+    std::atomic<std::uint64_t> headroom{3 * ModuleCost};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
+    {
+        const CompileMemory::Background first(memory, Module, {}, false);
+        Require(first.Admitted(), "the first background compile was refused with room for it and one at use");
+        const auto used = ModuleCost * 3 / 4;
+        headroom = 3 * ModuleCost - used;
+        {
+            const CompileMemory::Background early(memory, Module, {}, false);
+            Require(!early.Admitted(), "a second background compile was admitted while the first one's whole estimate still counted");
+        }
+        memory.NoteUsed(used);
+        const CompileMemory::Background second(memory, Module, {}, false);
+        Require(second.Admitted(), "a background compile was refused although the running one had already taken most of its estimate from the memory counted as free");
+    }
+    headroom = 2 * ModuleCost;
+    const CompileMemory::Background after(memory, Module, {}, false);
+    Require(after.Admitted(), "finished background compiles left part of their estimate counted");
+    int calls = 0;
+    headroom = 3 * ModuleCost;
+    const auto result = memory.Compile(Module, "test", [&] {
+        ++calls;
+        memory.NoteUsed(ModuleCost);
+        return VK_SUCCESS;
+    });
+    Require(result == VK_SUCCESS && calls == 1, "a foreground compile that reported its use did not run");
+}
+
 void CheckForegroundIsNeverHeld() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{0}; }, 1ms, ModuleCost);
     int calls = 0;
@@ -917,6 +946,7 @@ int main() {
         CheckBackgroundLeavesTheReserve();
         CheckBackgroundBesideForegroundLeavesTheReserve();
         CheckForegroundIsNeverHeld();
+        CheckRunningBuildIsChargedForWhatItHasNotTaken();
         CheckBackgroundWaitsForForeground();
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();

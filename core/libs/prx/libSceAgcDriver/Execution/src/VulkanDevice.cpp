@@ -100,6 +100,7 @@
 #ifdef _WIN32
 #include <set>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -696,7 +697,22 @@ std::string HexCode(std::uint64_t value) {
     return text;
 }
 
-bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error) {
+constexpr std::chrono::milliseconds ComputeCompileHelperSample{250};
+
+#ifndef _WIN32
+std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
+    std::ifstream status("/proc/" + std::to_string(process) + "/status");
+    std::string label;
+    std::uint64_t kib = 0;
+    while (status >> label) {
+        if (label == "RssAnon:" && status >> kib) return kib * 1024u;
+        status.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    }
+    return std::nullopt;
+}
+#endif
+
+bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, const std::function<void(std::uint64_t)>& observe = {}) {
     const auto errorPath = ComputeCompileHelperErrorPath(cacheOutPath);
 #ifdef _WIN32
     const auto quote = [](const std::wstring& value) {
@@ -748,7 +764,20 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         error = "CreateProcessW failed with error " + std::to_string(GetLastError());
         return false;
     }
-    const bool finished = WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::chrono::milliseconds(ComputeCompileHelperTimeout).count())) == WAIT_OBJECT_0;
+    const auto deadline = std::chrono::steady_clock::now() + ComputeCompileHelperTimeout;
+    bool finished = false;
+    for (;;) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (left.count() <= 0) break;
+        if (WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::min(left, ComputeCompileHelperSample).count())) == WAIT_OBJECT_0) {
+            finished = true;
+            break;
+        }
+        if (!observe) continue;
+        PROCESS_MEMORY_COUNTERS_EX counters{};
+        counters.cb = sizeof(counters);
+        if (K32GetProcessMemoryInfo(process.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0) observe(static_cast<std::uint64_t>(counters.PrivateUsage));
+    }
     if (!finished) {
         TerminateProcess(process.hProcess, 1);
         WaitForSingleObject(process.hProcess, INFINITE);
@@ -796,8 +825,13 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         _exit(127);
     }
     const auto deadline = std::chrono::steady_clock::now() + ComputeCompileHelperTimeout;
+    auto sampled = std::chrono::steady_clock::now();
     int status = 0;
     for (;;) {
+        if (observe && std::chrono::steady_clock::now() - sampled >= ComputeCompileHelperSample) {
+            sampled = std::chrono::steady_clock::now();
+            if (const auto used = HelperPrivateBytes(child)) observe(*used);
+        }
         const pid_t reaped = waitpid(child, &status, WNOHANG);
         if (reaped == child) break;
         if (reaped < 0 && errno != EINTR) {
@@ -4071,14 +4105,14 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs) {
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe) {
     runs = 0;
     std::string first;
     for (;;) {
         ++runs;
         std::error_code ignored;
         std::filesystem::remove(cacheOutPath, ignored);
-        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error)) return true;
+        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe)) return true;
         const bool silent = error.starts_with("helper exited with code ") && error.find("compute pipeline replay:") == std::string::npos;
         if (runs >= 2 || !silent) {
             if (!first.empty()) error = "the helper failed twice: " + error + "; the first run: " + first;
@@ -8190,7 +8224,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, words] { return ComputeHelperSlotLimit(configuredJobs, words); });
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
                         unsigned runs = 0;
-                        ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs);
+                        ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [](std::uint64_t used) { PipelineCompileMemory().NoteUsed(used); });
                         return VK_SUCCESS;
                     }));
                 }
