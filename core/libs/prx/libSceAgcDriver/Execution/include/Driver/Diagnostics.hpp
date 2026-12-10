@@ -50,14 +50,15 @@ std::uint64_t AheadPrebuilds(AheadPrebuild what);
 
 class AheadPrebuildSlot {
 public:
-    void Settle(std::shared_ptr<const ShaderRecompiler::RecompileResult> built, bool request);
-    bool Settled(std::shared_ptr<const ShaderRecompiler::RecompileResult>& built, bool& request) const;
+    enum class State { Pending, NotRequested, NoModule, Requested };
+    void Settle(const std::shared_ptr<const ShaderRecompiler::RecompileResult>& built, bool request);
+    State Read(std::uint64_t& low, std::uint64_t& high) const;
 
 private:
     mutable std::mutex mutex;
-    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
-    bool requested = false;
-    bool settled = false;
+    std::uint64_t identityLow = 0;
+    std::uint64_t identityHigh = 0;
+    State state = State::Pending;
 };
 
 void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<AheadPrebuildSlot> slot);

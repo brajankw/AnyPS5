@@ -355,6 +355,11 @@ void testAheadPrebuildMismatches() {
     settledLater->Settle(first, true);
     NoteAheadPrebuildUse(64u, 0x1000u, result(1u).get());
     check(used() == usedStart + 3u, "a module made after the request was recorded was not compared with its dispatch");
+    auto held = result(3u);
+    NoteAheadPrebuildRequest(68u, 0x1000u, held);
+    check(held.use_count() == 1, "a request ahead kept its module alive until its dispatch ran");
+    NoteAheadPrebuildUse(68u, 0x1000u, held.get());
+    check(used() == usedStart + 4u, "a request ahead that kept no module was not compared with its dispatch");
 }
 
 void testComputeVariantLog() {

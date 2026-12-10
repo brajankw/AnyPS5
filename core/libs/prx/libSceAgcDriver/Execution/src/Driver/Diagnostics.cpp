@@ -180,25 +180,25 @@ std::map<std::size_t, AheadPrebuildRequest>& AheadPrebuildRequests() {
 }
 
 bool Counted(const AheadPrebuildSlot& slot) {
-    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
-    bool requested = false;
-    return !slot.Settled(result, requested) || requested;
+    std::uint64_t low = 0, high = 0;
+    return slot.Read(low, high) != AheadPrebuildSlot::State::NotRequested;
 }
 
 }
 
-void AheadPrebuildSlot::Settle(std::shared_ptr<const ShaderRecompiler::RecompileResult> built, bool request) {
+void AheadPrebuildSlot::Settle(const std::shared_ptr<const ShaderRecompiler::RecompileResult>& built, bool request) {
+    const auto identity = request && built != nullptr ? Graphics::DescribedPipelineIdentity(*built) : ShaderRecompiler::PipelineIdentity{};
     std::lock_guard lock(mutex);
-    result = std::move(built);
-    requested = request;
-    settled = true;
+    identityLow = identity.low;
+    identityHigh = identity.high;
+    state = !request ? State::NotRequested : built == nullptr ? State::NoModule : State::Requested;
 }
 
-bool AheadPrebuildSlot::Settled(std::shared_ptr<const ShaderRecompiler::RecompileResult>& built, bool& request) const {
+AheadPrebuildSlot::State AheadPrebuildSlot::Read(std::uint64_t& low, std::uint64_t& high) const {
     std::lock_guard lock(mutex);
-    built = result;
-    request = requested;
-    return settled;
+    low = identityLow;
+    high = identityHigh;
+    return state;
 }
 
 void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<AheadPrebuildSlot> slot) {
@@ -217,18 +217,19 @@ void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const
     if (found == requests.end()) return;
     const auto request = std::move(found->second);
     requests.erase(found);
-    std::shared_ptr<const ShaderRecompiler::RecompileResult> built;
-    bool requested = false;
-    if (!request.slot->Settled(built, requested)) {
+    std::uint64_t low = 0, high = 0;
+    const auto state = request.slot->Read(low, high);
+    if (state == AheadPrebuildSlot::State::Pending) {
         NoteAheadPrebuild(AheadPrebuild::Late);
         return;
     }
-    if (!requested) return;
-    if (result == nullptr || built == nullptr) {
+    if (state == AheadPrebuildSlot::State::NotRequested) return;
+    if (result == nullptr || state == AheadPrebuildSlot::State::NoModule) {
         NoteAheadPrebuild(AheadPrebuild::Unreached);
         return;
     }
-    if (request.address != address || (built.get() != result && !(Graphics::DescribedPipelineIdentity(*built) == Graphics::DescribedPipelineIdentity(*result)))) NoteAheadPrebuild(AheadPrebuild::Mismatched);
+    const auto identity = Graphics::DescribedPipelineIdentity(*result);
+    if (request.address != address || identity.low != low || identity.high != high) NoteAheadPrebuild(AheadPrebuild::Mismatched);
     else NoteAheadPrebuild(AheadPrebuild::Used);
 }
 
