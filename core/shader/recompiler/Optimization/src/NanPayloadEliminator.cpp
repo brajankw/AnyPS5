@@ -308,12 +308,37 @@ public:
         return tieSets.back();
     }
 
-    [[nodiscard]] std::vector<IrValue*> Removable(const std::vector<IrValue*>& candidates, bool& exhausted) {
+    [[nodiscard]] std::vector<IrValue*> Removable(const IrProgram& program, const std::vector<IrValue*>& candidates, bool& exhausted) {
         std::size_t remaining = 0;
         for (const IrValue* candidate : candidates) {
             if (sourceFlags.at(candidate->Id()) == 0u) ++remaining;
             sourceFlags.at(candidate->Id()) = 1u;
         }
+        const auto isFloatSampleAddress = [&](const IrValue& address, std::size_t operand) {
+            if (!address.HasUses()) return false;
+            for (const IrUse& addrUse : address.OperandUses()) {
+                const IrValue* img = addrUse.user;
+                const IrOpcode iop = img->Opcode();
+                if (iop != IrOpcode::ImageSampleRaw && iop != IrOpcode::ImageGatherRaw && iop != IrOpcode::ImageQueryLod) return false;
+                const auto& mem = program.Resources().memoryInfo.at(img->Flags<MemoryFlags>().index);
+                if ((mem.imageSampleFlags & RdnaImageSampleFlagA16) != 0u) return false;
+                if ((mem.imageSampleFlags & RdnaImageSampleFlagOffset) != 0u && operand == 0u) return false;
+            }
+            return true;
+        };
+        const auto isLaneTransfer = [](const IrValue& user, std::size_t operand) {
+            switch (user.Opcode()) {
+                case IrOpcode::ReadFirstLane:
+                case IrOpcode::ReadLane:
+                case IrOpcode::DppMoveU32:
+                    return operand == 0u;
+                case IrOpcode::DppUpdateU32:
+                case IrOpcode::Permlane16U32:
+                    return operand == 0u || operand == 1u;
+                default:
+                    return false;
+            }
+        };
         std::size_t steps = 0;
         for (std::size_t iteration = 0; iteration < MaxIterations && remaining != 0u; ++iteration) {
             std::fill(states.begin(), states.end(), Difference::Equal);
@@ -335,11 +360,18 @@ public:
                         return {};
                     }
                     const IrValue* user = use.user;
-                    if (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode())) {
+                    if (user->Opcode() == IrOpcode::MakeImageAddress) {
+                        const auto argSt = stateOf(user->Argument(use.operand));
+                        if (argSt == Difference::NanPayload && isFloatSampleAddress(*user, use.operand)) continue;
+                        if (argSt != Difference::Equal) observed.push_back(current);
+                        continue;
+                    }
+                    const bool laneOp = isLaneTransfer(*user, use.operand);
+                    if (!laneOp && (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode()))) {
                         if (stateOf(user->Argument(use.operand)) != Difference::Equal) observed.push_back(current);
                         continue;
                     }
-                    auto [state, cause] = sourceFlags.at(user->Id()) != 0u ? sourceTransfer(*user) : transfer(*user);
+                    auto [state, cause] = laneOp ? std::pair<Difference, const IrValue*>{stateOf(user->Argument(use.operand)), nullptr} : (sourceFlags.at(user->Id()) != 0u ? sourceTransfer(*user) : transfer(*user));
                     const Difference old = states.at(user->Id());
                     bool changed = state > old;
                     if (!changed && state == old && state != Difference::Equal) {
@@ -664,7 +696,7 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
             }
         }
         bool exhausted = false;
-        removable = analysis.Removable(candidates, exhausted);
+        removable = analysis.Removable(program, candidates, exhausted);
         if (exhausted) ++stats.budgetExhausted;
     } catch (const std::out_of_range&) {
         ++stats.budgetExhausted;
