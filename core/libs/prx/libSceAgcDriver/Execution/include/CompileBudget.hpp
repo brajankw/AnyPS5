@@ -329,6 +329,23 @@ public:
         changed.notify_all();
     }
 
+    bool AwaitRoom(std::chrono::milliseconds limit) {
+        std::unique_lock lock(mutex);
+        const auto room = [&] {
+            const auto available = headroom();
+            const auto job = jobHeadroom ? jobHeadroom() : std::nullopt;
+            const auto unlimited = std::numeric_limits<std::uint64_t>::max();
+            const auto host = available ? *available - std::min(*available, reserve) : unlimited;
+            return backgroundBytes + foregroundBytes <= std::min(host, job.value_or(unlimited));
+        };
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!room()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            changed.wait_for(lock, std::min<std::chrono::steady_clock::duration>(poll, deadline - std::chrono::steady_clock::now()));
+        }
+        return true;
+    }
+
     std::uint64_t BackgroundInFlight() const {
         std::lock_guard lock(mutex);
         return background;

@@ -609,6 +609,22 @@ void CheckRunningBuildIsChargedForWhatItHasNotTaken() {
     Require(result == VK_SUCCESS && calls == 1, "a foreground compile that reported its use did not run");
 }
 
+void CheckAwaitRoomWaitsForHeadroom() {
+    std::atomic<std::uint64_t> headroom{2 * ModuleCost};
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
+    const CompileMemory::Background running(memory, Module, {}, false);
+    Require(running.Admitted(), "a background compile was refused with room for it and one at use");
+    headroom = ModuleCost / 2;
+    Require(!memory.AwaitRoom(20ms), "a wait for host memory found room that was not there");
+    std::thread grow([&] {
+        std::this_thread::sleep_for(20ms);
+        headroom = ModuleCost;
+    });
+    const bool found = memory.AwaitRoom(5s);
+    grow.join();
+    Require(found, "a wait for host memory did not end when the room came back");
+}
+
 void CheckForegroundIsNeverHeld() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{0}; }, 1ms, ModuleCost);
     int calls = 0;
@@ -947,6 +963,7 @@ int main() {
         CheckBackgroundBesideForegroundLeavesTheReserve();
         CheckForegroundIsNeverHeld();
         CheckRunningBuildIsChargedForWhatItHasNotTaken();
+        CheckAwaitRoomWaitsForHeadroom();
         CheckBackgroundWaitsForForeground();
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();

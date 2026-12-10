@@ -80,12 +80,14 @@ int CheckFailingHelperReason(const char* self) {
 
 int CheckSilentHelperRunsOnceMore(const char* self) {
     const auto helper = std::filesystem::absolute(self);
+    unsigned waits = 0;
     const auto run = [&](const char* mode, unsigned& runs, std::string& error) {
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-retry-" + std::string(mode) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(directory);
         const auto capture = directory / "capture.aps5cp";
         std::ofstream(capture, std::ios::binary) << mode << '\n';
-        const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs);
+        waits = 0;
+        const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs, {}, [&] { ++waits; });
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
         return ran;
@@ -93,10 +95,12 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     unsigned runs = 0;
     std::string error;
     bool ran = run("silent-once", runs, error);
+    Require(waits == 1, "a helper that ended silently was not held until host memory had room before its second run (" + std::to_string(waits) + " waits)");
     Require(ran && runs == 2, "a helper that exited with code 1 and nothing of its own was not run once more (" + std::to_string(runs) + " runs): " + error);
     ran = run("silent", runs, error);
     Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
     ran = run("message-once", runs, error);
+    Require(waits == 0, "a helper that printed its own error waited for host memory");
     Require(!ran && runs == 1, "a helper that printed its own error was run once more (" + std::to_string(runs) + " runs): " + error);
     std::cout << "compute compile helper runs once more after a silent exit\n";
     return 0;

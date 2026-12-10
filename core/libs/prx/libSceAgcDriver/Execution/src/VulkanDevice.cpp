@@ -698,6 +698,7 @@ std::string HexCode(std::uint64_t value) {
 }
 
 constexpr std::chrono::milliseconds ComputeCompileHelperSample{250};
+constexpr std::chrono::seconds ComputeCompileHelperRetryWait{120};
 
 #ifndef _WIN32
 std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
@@ -4105,7 +4106,7 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe) {
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<void()>& beforeSecondRun) {
     runs = 0;
     std::string first;
     for (;;) {
@@ -4119,7 +4120,8 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
             return false;
         }
         first = error;
-        std::fprintf(stderr, "[compute-helper] %s; the helper said nothing of its own, so it runs once more before the build falls back to an in-process compile\n", error.c_str());
+        std::fprintf(stderr, "[compute-helper] %s; the helper said nothing of its own, so it runs once more, when host memory has room again, before the build falls back to an in-process compile\n", error.c_str());
+        if (beforeSecondRun) beforeSecondRun();
     }
 }
 
@@ -8224,7 +8226,10 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, words] { return ComputeHelperSlotLimit(configuredJobs, words); });
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
                         unsigned runs = 0;
-                        ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [](std::uint64_t used) { PipelineCompileMemory().NoteUsed(used); });
+                        ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [](std::uint64_t used) { PipelineCompileMemory().NoteUsed(used); }, [] {
+                            PipelineCompileMemory().NoteUsed(0);
+                            if (!PipelineCompileMemory().AwaitRoom(ComputeCompileHelperRetryWait)) std::fprintf(stderr, "[compute-helper] host memory had no room after %lld s; the helper runs once more anyway\n", static_cast<long long>(ComputeCompileHelperRetryWait.count()));
+                        });
                         return VK_SUCCESS;
                     }));
                 }
