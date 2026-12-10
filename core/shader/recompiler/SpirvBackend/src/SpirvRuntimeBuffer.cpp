@@ -1238,6 +1238,10 @@ void PrepareRuntimeBufferFields(SpirvValueEmitContext& context, const IrValue& h
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
     state.faultChecks.clear();
     state.faultDominators.clear();
+    state.checkedSrtGuards.clear();
+    state.pendingSrtGuardFlag = 0u;
+    state.pendingSrtGuardHalf = 0u;
+    state.pendingSrtGuardShared = false;
     state.faultCheckDedup = std::getenv("APS5_NO_FAULT_CHECK_DEDUP") == nullptr;
     if (!state.faultCheckDedup) return;
     const auto& order = program.BlockOrder();

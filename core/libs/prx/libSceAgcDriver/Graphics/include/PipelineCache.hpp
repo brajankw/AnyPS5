@@ -30,8 +30,11 @@ public:
     PipelineCache& operator=(const PipelineCache&) = delete;
     VkPipelineCache Handle() const { return cache; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
+    bool MergeCache(VkPipelineCache source);
     void SaveNow();
     void SaveUnlessBusy();
+    static std::span<const std::byte> UnwrapFilePayload(std::span<const std::byte> bytes);
+    static std::vector<std::byte> WrapFilePayload(std::span<const std::byte> payload);
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
     static std::uint64_t PostponedSaves();
