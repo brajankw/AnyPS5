@@ -67,7 +67,7 @@ Options Parse(int argc, char** argv) {
             std::uint32_t parsedJobs = 0u;
             const auto parsed = std::from_chars(text.data(), text.data() + text.size(), parsedJobs);
             if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || parsedJobs == 0u) throw std::runtime_error("invalid --jobs value: " + std::string(text));
-            result.jobs = std::min(parsedJobs, 16u);
+            result.jobs = std::min(parsedJobs, 32u);
         }
         else if (argument == "--fixture" && !result.fixture) result.fixture = true;
         else if (argument == "--inspect" && !result.inspect) result.inspect = true;
@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
             const auto exe = SelfExecutablePath(argv[0]);
-            const auto workerCount = std::min<std::size_t>(pendingCaptures.size(), options.jobs != 0u ? options.jobs : std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 8u));
+            const auto workerCount = std::min<std::size_t>(pendingCaptures.size(), options.jobs != 0u ? options.jobs : std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 16u));
             std::error_code tempError;
             const auto tempDir = std::filesystem::temp_directory_path(tempError);
             if (tempError) throw std::runtime_error("cannot locate temporary directory");

@@ -470,7 +470,7 @@ std::uint32_t ReadComputeCompileHelperJobs() {
     const auto end = text + std::strlen(text);
     const auto parsed = std::from_chars(text, end, value);
     if (parsed.ec != std::errc{} || parsed.ptr != end || value == 0u) return 0u;
-    return std::min(value, 16u);
+    return std::min(value, 32u);
 }
 
 std::uint64_t AvailableHostMemoryBytes() {
@@ -490,13 +490,13 @@ std::uint64_t AvailableHostMemoryBytes() {
 #endif
 }
 
-std::uint32_t ComputeHelperSlotLimit(std::uint32_t configuredJobs) {
+std::uint32_t ComputeHelperSlotLimit(std::uint32_t configuredJobs, std::size_t spirvWords) {
     if (configuredJobs != 0u) return configuredJobs;
-    const auto maxJobs = std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 8u);
+    const auto maxJobs = std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 16u);
     const auto available = AvailableHostMemoryBytes();
     if (available == 0u) return 2u;
     static const std::uint64_t reserveBytes = std::max(std::uint64_t{4096} << 20u, CompileReserveFor(InstalledHostMemory(), std::getenv("APS5_COMPILE_RESERVE_MB")));
-    constexpr std::uint64_t helperEstimateBytes = std::uint64_t{3584} << 20u;
+    const std::uint64_t helperEstimateBytes = std::max<std::uint64_t>(std::uint64_t{1024} << 20u, static_cast<std::uint64_t>(spirvWords) * 1800u);
     if (available <= reserveBytes) return 1u;
     const auto byMemory = static_cast<std::uint32_t>((available - reserveBytes) / helperEstimateBytes);
     return std::clamp(byMemory, 1u, maxJobs);
@@ -7911,9 +7911,9 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     std::mutex& mutex;
                     std::condition_variable& ready;
                     std::uint32_t& active;
-                    HelperSlot(std::mutex& m, std::condition_variable& r, std::uint32_t& a, std::uint32_t configuredLimit) : mutex(m), ready(r), active(a) {
+                    HelperSlot(std::mutex& m, std::condition_variable& r, std::uint32_t& a, std::uint32_t configuredLimit, std::size_t spirvWords) : mutex(m), ready(r), active(a) {
                         std::unique_lock lock(mutex);
-                        ready.wait(lock, [&] { return active < ComputeHelperSlotLimit(configuredLimit); });
+                        ready.wait(lock, [&] { return active < ComputeHelperSlotLimit(configuredLimit, spirvWords); });
                         ++active;
                     }
                     ~HelperSlot() {
@@ -7928,7 +7928,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                 bool ran = false;
                 {
                     const CompileBudget::Idle budget;
-                    HelperSlot slot(state->computeHelperMutex, state->computeHelperReady, state->computeHelperActive, state->computeCompileHelperJobs);
+                    HelperSlot slot(state->computeHelperMutex, state->computeHelperReady, state->computeHelperActive, state->computeCompileHelperJobs, shader.spirv.size());
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
                         ran = RunComputeCompileHelper(state->computeCompileHelper, capturePath, cacheOutPath, helperError);
                         return VK_SUCCESS;
