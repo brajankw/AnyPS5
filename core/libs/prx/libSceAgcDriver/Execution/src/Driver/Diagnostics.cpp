@@ -26,6 +26,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 namespace AgcDriver::DriverDetail {
 
@@ -271,6 +272,25 @@ bool BeginAheadModule() {
 
 void EndAheadModule() {
     aheadModules.fetch_sub(1u, std::memory_order_acq_rel);
+}
+
+namespace {
+
+bool& aheadKnownToRun() {
+    static thread_local bool known = true;
+    return known;
+}
+
+}
+
+bool AheadKnownToRun() {
+    return aheadKnownToRun();
+}
+
+AheadKnownToRunScope::AheadKnownToRunScope(bool known) : previous(std::exchange(aheadKnownToRun(), known)) {}
+
+AheadKnownToRunScope::~AheadKnownToRunScope() {
+    aheadKnownToRun() = previous;
 }
 
 void SetAheadModuleHook(void (*hook)()) {

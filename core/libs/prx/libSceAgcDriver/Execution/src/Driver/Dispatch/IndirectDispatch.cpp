@@ -49,8 +49,10 @@ constexpr double CheckedDispatchMs = 4.0;
 
 struct CheckedIndirectProgramsStorage {};
 
-std::unordered_map<std::uint64_t, bool>& CheckedIndirectPrograms() {
-    return HostThreadLocal<std::unordered_map<std::uint64_t, bool>, CheckedIndirectProgramsStorage>();
+enum IndirectCheck : std::uint8_t { NoCheck, CheckAfterCost, CheckAfterEmpty };
+
+std::unordered_map<std::uint64_t, std::uint8_t>& CheckedIndirectPrograms() {
+    return HostThreadLocal<std::unordered_map<std::uint64_t, std::uint8_t>, CheckedIndirectProgramsStorage>();
 }
 
 void NoteEmptyIndirectCheck(std::uint64_t program, const std::array<std::uint32_t, 5>& counts, double readMs, double dispatchMs, bool backToGpu) {
@@ -83,7 +85,7 @@ void NoteEmptyIndirectCheck(std::uint64_t program, const std::array<std::uint32_
 }
 
 void Driver::noteDirectDispatch(std::uint64_t program) {
-    if (EmptyIndirectDispatchSkip()) CheckedIndirectPrograms().try_emplace(program, false);
+    if (EmptyIndirectDispatchSkip()) CheckedIndirectPrograms().try_emplace(program, NoCheck);
 }
 
 void Driver::countIndirect(int path, double readMs) {
@@ -218,9 +220,13 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
     const auto program = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
     auto& checking = CheckedIndirectPrograms();
     const auto known = checking.find(program);
-    const bool check = known == checking.end() || known->second;
+    const bool check = known == checking.end() || known->second != NoCheck;
     if (resolvingAhead()) {
-        if (!check || (prebuildingAhead() && CheckedIndirectPrebuild())) dispatch(queue, unresolved, submission, arguments);
+        const bool lastEmpty = known != checking.end() && known->second == CheckAfterEmpty;
+        if (!check || (prebuildingAhead() && CheckedIndirectPrebuild() && !lastEmpty)) {
+            const AheadKnownToRunScope knownToRun(known != checking.end());
+            dispatch(queue, unresolved, submission, arguments);
+        }
         return IndirectDispatchResult::DispatchPath;
     }
     std::array<std::uint32_t, 5> counts{};
@@ -231,7 +237,7 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
         counts = readDispatchArguments(submission.queue, arguments, initiator);
         readMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count();
         if (counts[1] == 0 || counts[2] == 0 || counts[3] == 0) {
-            checking[program] = true;
+            checking[program] = CheckAfterEmpty;
             auto& parked = resolvedAhead();
             parked.erase(currentPacketOffset());
             NoteAheadPrebuildSkipped(currentPacketOffset());
@@ -246,7 +252,7 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
     dispatch(queue, unresolved, submission, arguments);
     const auto dispatchMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     const bool expensive = dispatchMs >= CheckedDispatchMs;
-    checking[program] = expensive;
+    checking[program] = expensive ? CheckAfterCost : NoCheck;
     if (check) NoteEmptyIndirectCheck(program, counts, readMs, dispatchMs, !expensive);
     return IndirectDispatchResult::DispatchPath;
 }

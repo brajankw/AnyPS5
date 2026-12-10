@@ -62,6 +62,12 @@ void HoldModule() {
     ModulesReleased.wait(false, std::memory_order_acquire);
 }
 
+std::atomic<unsigned> ModulesCounted{0};
+
+void CountModule() {
+    ModulesCounted.fetch_add(1, std::memory_order_acq_rel);
+}
+
 void ReleaseModules() {
     ModulesReleased.store(true, std::memory_order_release);
     ModulesReleased.notify_all();
@@ -264,7 +270,8 @@ int main(int argc, char** argv) {
         const bool indirect = argc == 2 && std::string_view(argv[1]) == "indirect";
         const bool moduleHook = argc == 2 && std::string_view(argv[1]) == "module-hook";
         const bool memoryRefused = argc == 2 && std::string_view(argv[1]) == "memory-refused";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect || moduleHook || memoryRefused, "unknown prebuild fixture mode");
+        const bool emptyKnown = argc == 2 && std::string_view(argv[1]) == "empty-known";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect || moduleHook || memoryRefused || emptyKnown, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -279,6 +286,46 @@ int main(int argc, char** argv) {
         Require(sceAgcDriverSubmitAcb(0x28, &warmPacket) == 0, "the warm-up submit failed");
         WaitDone(Slots[2], "the warm-up dispatch did not finish");
         Require(Slots[2].output[0] == 0x9abcu, "the warm-up dispatch stored " + std::to_string(Slots[2].output[0]));
+        if (emptyKnown) {
+            const auto settle = [](const char* what) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                while (AgcDriver::DriverDetail::AheadModulesInFlight() != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                Require(AgcDriver::DriverDetail::AheadModulesInFlight() == 0, what);
+                AgcDriverWaitIdle_nid_postfix();
+            };
+            AgcDriverSetAheadModuleHook_nid_postfix(&CountModule);
+            Prepare(Slots[1], 0x5678u);
+            IndirectGroups = {0u, 1u, 1u, 0u};
+            std::vector<std::uint32_t> empty;
+            DispatchSlotIndirect(empty, Slots[1], NewReaderCode.data());
+            Packet emptyPacket{empty.data(), static_cast<std::uint32_t>(empty.size()), 0, {}};
+            Require(sceAgcDriverSubmitDcb(&emptyPacket) == 0, "the submit of the empty indirect dispatch failed");
+            WaitDone(Slots[1], "the empty indirect dispatch did not finish");
+            Require(Slots[1].output[0] == 0u, "an indirect dispatch with a zero group count ran");
+            settle("the modules made ahead of the empty indirect dispatch did not finish");
+            Prepare(Slots[3], 0x4321u);
+            std::vector<std::uint32_t> other;
+            DispatchSlot(other, Slots[3], FourStoreCode.data());
+            Packet otherPacket{other.data(), static_cast<std::uint32_t>(other.size()), 0, {}};
+            Require(sceAgcDriverSubmitAcb(0x28, &otherPacket) == 0, "the submit of a new program on a compute queue failed");
+            WaitDone(Slots[3], "the new program on a compute queue did not finish");
+            settle("the modules made for the compute queue did not finish");
+            const auto counted = ModulesCounted.load(std::memory_order_acquire);
+            Slots[1].done = 0;
+            IndirectGroups = {1u, 1u, 1u, 0u};
+            std::vector<std::uint32_t> again;
+            DispatchSlotIndirect(again, Slots[1], NewReaderCode.data());
+            Packet againPacket{again.data(), static_cast<std::uint32_t>(again.size()), 0, {}};
+            Require(sceAgcDriverSubmitDcb(&againPacket) == 0, "the submit of the indirect dispatch with work failed");
+            WaitDone(Slots[1], "the indirect dispatch with work did not finish");
+            Require(Slots[1].output[0] == 0x5678u && Slots[1].output[1] == 0x5678u, "the indirect dispatch with work stored " + std::to_string(Slots[1].output[0]) + " and " + std::to_string(Slots[1].output[1]));
+            settle("the modules made ahead of the indirect dispatch with work did not finish");
+            Require(ModulesCounted.load(std::memory_order_acquire) == counted, "queue 0's walk ahead made a module for an indirect dispatch whose program its last empty check had found empty (" + std::to_string(ModulesCounted.load() - counted) + " modules)");
+            AgcDriverSetAheadModuleHook_nid_postfix(nullptr);
+            std::cout << "graphics queue pipeline prebuild test passed (no build ahead for a program last found empty)\n";
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         if (prepared) {
             Prepare(Slots[3], 0xdef0u);
             std::vector<std::uint32_t> warmNew;

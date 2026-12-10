@@ -73,6 +73,18 @@ std::size_t AheadModulesInFlight();
 bool BeginAheadModule();
 void EndAheadModule();
 void SetAheadModuleHook(void (*hook)());
+bool AheadKnownToRun();
+
+class AheadKnownToRunScope {
+public:
+    explicit AheadKnownToRunScope(bool known);
+    ~AheadKnownToRunScope();
+    AheadKnownToRunScope(const AheadKnownToRunScope&) = delete;
+    AheadKnownToRunScope& operator=(const AheadKnownToRunScope&) = delete;
+
+private:
+    bool previous;
+};
 void RunAheadModuleHook();
 
 enum class ComputeVariantInputKind : std::uint32_t { Dispatch, User, Buffer, Image, Sampler, Specialization, Table, BufferField, ImageField };
