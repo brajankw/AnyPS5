@@ -116,11 +116,11 @@ IrF32 TranslationContext::readF16AsF32(const RdnaOperand& operand, bool nanPaylo
     return value;
 }
 
-IrF32 TranslationContext::readMixF32(const RdnaOperand& operand) {
+IrF32 TranslationContext::readMixF32(const RdnaOperand& operand, bool nanPayloadUnused) {
     if (!operand.opSelHi) {
         return IrF32(*readOperand(operand, IrType::F32));
     }
-    return flushF16InputValue(readF16LaneAsF32(operand, operand.opSel, false));
+    return flushF16InputValue(readF16LaneAsF32(operand, operand.opSel, false, nanPayloadUnused));
 }
 
 IrF32 TranslationContext::mixNanSourceF32(const RdnaOperand& operand, IrF32 value) {
