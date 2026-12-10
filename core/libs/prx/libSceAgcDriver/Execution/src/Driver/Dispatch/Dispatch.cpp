@@ -828,7 +828,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         try {
                             RunAheadModuleHook();
                             result = rebound->Materialize(*capture);
-                            if (!inputs.empty() && result->spirv.size() > 100000u) NoteComputeVariant(address, *result, &capture->snapshot, std::move(inputs), true);
+                            if (!inputs.empty() && result->spirv.size() > 100000u) NoteComputeVariant(address, *result, &capture->snapshot, capture->plan != nullptr ? &capture->plan->info : nullptr, std::move(inputs), true);
                             const auto limit = MaxComputeSpirvWords();
                             requested = (limit == 0 || result->spirv.size() <= limit) && !result->windowSelects && localDevice->ComputePipelineAhead(*result) == VulkanDevice::PipelineAhead::Start;
                         } catch (...) {
@@ -881,7 +881,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
             timing.Mark("materialize");
             if (resolving) groupStats.materializeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-            if (profile && compiledResult->spirv.size() > 100000u) NoteComputeVariant(address, *compiledResult, capture != nullptr ? &capture->snapshot : nullptr, variantInputs(), resolving);
+            if (profile && compiledResult->spirv.size() > 100000u) NoteComputeVariant(address, *compiledResult, capture != nullptr ? &capture->snapshot : nullptr, capture != nullptr && capture->plan != nullptr ? &capture->plan->info : nullptr, variantInputs(), resolving);
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();

@@ -18,6 +18,7 @@
 namespace ShaderRecompiler {
 struct RecompileResult;
 struct ResourceSnapshot;
+struct ShaderInfo;
 }
 
 namespace AgcDriver::DriverDetail {
@@ -73,17 +74,19 @@ void EndAheadModule();
 void SetAheadModuleHook(void (*hook)());
 void RunAheadModuleHook();
 
-enum class ComputeVariantInputKind : std::uint32_t { Dispatch, User, Buffer, Image, Sampler, Specialization, Table };
+enum class ComputeVariantInputKind : std::uint32_t { Dispatch, User, Buffer, Image, Sampler, Specialization, Table, BufferField, ImageField };
+enum class ComputeVariantField : std::uint32_t { Present = 0, BufferStride = 1, BufferFormat = 2, BufferTail = 3, BufferMisalignment = 4, ImageFormat = 1, ImageSwizzle = 2, ImageLevels = 3, ImageType = 4, ImageTileMode = 5, ImageMinLod = 6, ImageExtent = 7 };
 enum class ComputeVariantDispatchInput : std::uint32_t { Initiator, Resource1, Resource2, Wave, PartialX, PartialY, PartialZ, WindowSelects, GroupLayout, Tables, NullRootReads, SrtPoison, UniformFill };
 
 struct ComputeVariantInput {
     std::uint32_t id = 0;
     std::uint32_t value = 0;
+    bool read = true;
 };
 
 std::uint32_t ComputeVariantInputId(ComputeVariantInputKind kind, std::uint32_t index, std::uint32_t word);
 std::string ComputeVariantInputName(std::uint32_t id);
-void AppendComputeVariantInputs(std::vector<ComputeVariantInput>& inputs, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot);
+void AppendComputeVariantInputs(std::vector<ComputeVariantInput>& inputs, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot, const ShaderRecompiler::ShaderInfo* info);
 
 class ComputeVariantLog {
 public:
@@ -109,7 +112,7 @@ private:
     std::size_t variantLimit;
 };
 
-void NoteComputeVariant(std::uint64_t program, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot, std::vector<ComputeVariantInput> inputs, bool ahead);
+void NoteComputeVariant(std::uint64_t program, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot, const ShaderRecompiler::ShaderInfo* info, std::vector<ComputeVariantInput> inputs, bool ahead);
 
 class SlidingWaitBudget {
 public:

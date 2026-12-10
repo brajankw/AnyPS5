@@ -16,6 +16,7 @@
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
@@ -371,7 +372,7 @@ void testComputeVariantLog() {
     check(line.has_value(), "a second variant of a program was not reported");
     check(line->find("program 0x1000") != std::string::npos && line->find("variant 000000000000000b") != std::string::npos && line->find("variant 000000000000000a") != std::string::npos, (std::string("the variant line does not name the program and both variants: ") + *line).c_str());
     check(line->find("image[1].dword3 0xfac->0x688") != std::string::npos, (std::string("the variant line does not name the image word that differs: ") + *line).c_str());
-    check(line->find("buffer[0].dword0") == std::string::npos && line->find("in 1 inputs, leaving out 1") != std::string::npos, (std::string("the variant line listed a word that also changed within one variant: ") + *line).c_str());
+    check(line->find("buffer[0].dword0") == std::string::npos && line->find("in 1 inputs the module generator reads and 0 it only carries, leaving out 1") != std::string::npos, (std::string("the variant line listed a word that also changed within one variant: ") + *line).c_str());
     check(line->find("ahead") != std::string::npos && line->find("same front end") != std::string::npos, (std::string("the variant line does not say how it was built and whether the front end differs: ") + *line).c_str());
     check(!log.Note(0x1000u, 0xb, 1, 120, false, inputs(0x400u, 0x688u, 7)), "a second variant seen again was reported as new");
     check(!log.Note(0x2000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)), "the first variant of another program was reported as new");
@@ -381,6 +382,59 @@ void testComputeVariantLog() {
     check(!log.Note(0x2000u, 0xd, 2, 90, false, inputs(0x100u, 0x111u, 9)), "a line was written past the line limit");
     check(!log.Note(0x3000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)) && !log.Note(0x3000u, 0xe, 1, 100, false, inputs(0x100u, 0x222u, 7)), "a program past the program limit was tracked");
     check(ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(ComputeVariantDispatchInput::Resource1), 0)) == "rsrc1" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Table, 2, 1)) == "image-table[2].keys" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Sampler, 4, 2)) == "sampler[4].dword2", "a variant input is misnamed");
+}
+
+void testComputeVariantReadFields() {
+    using namespace AgcDriver::DriverDetail;
+    ShaderRecompiler::ShaderInfo info;
+    ShaderRecompiler::BufferResource written;
+    written.written = true;
+    ShaderRecompiler::BufferResource readOnly;
+    readOnly.read = true;
+    info.buffers = {written, readOnly};
+    ShaderRecompiler::ImageResource sampled;
+    sampled.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
+    sampled.read = true;
+    info.images = {sampled};
+    const auto snapshot = [](std::uint32_t writtenBase, std::uint32_t readBase, std::uint32_t readRecords, std::array<std::uint32_t, 8> image) {
+        ShaderRecompiler::ResourceSnapshot made;
+        const auto buffer = [](std::uint32_t base, std::uint32_t records) {
+            ShaderRecompiler::DescriptorValue value;
+            value.dwords = {base, 0x00040000u, records, 0x31016facu, 0u, 0u, 0u, 0u};
+            value.dwordCount = 4;
+            value.availableDwordMask = 0xfu;
+            return value;
+        };
+        made.buffers = {buffer(writtenBase, 0x100000u), buffer(readBase, readRecords)};
+        ShaderRecompiler::DescriptorValue value;
+        value.dwords = image;
+        value.dwordCount = 8;
+        value.availableDwordMask = 0xffu;
+        made.images = {value};
+        return made;
+    };
+    const std::array<std::uint32_t, 8> first{0xfbb90900u, 0xc0700000u, 0x03ffc0ffu, 0x91800204u, 0u, 0u, 0x280000u, 0xfbb989u};
+    const std::array<std::uint32_t, 8> second{0x1056e440u, 0x01600000u, 0u, 0x90500204u, 0u, 0u, 0u, 0u};
+    ShaderRecompiler::RecompileResult result;
+    ComputeVariantLog log(4, 4, 4);
+    const auto note = [&](std::uint64_t variant, const ShaderRecompiler::ResourceSnapshot& made) {
+        std::vector<ComputeVariantInput> inputs;
+        AppendComputeVariantInputs(inputs, result, &made, &info);
+        return log.Note(0x1000u, variant, 1, 100, true, std::move(inputs));
+    };
+    check(!note(0xa, snapshot(0x51b0d100u, 0xb3735f00u, 0x100000u, first)), "the first variant of a program was reported as new");
+    const auto line = note(0xb, snapshot(0x51b45900u, 0xb373cf00u, 0x8000u, second));
+    check(line.has_value(), "a variant with another image was not reported");
+    const auto read = line->substr(0, line->find("; carried:"));
+    const auto carried = line->find("; carried:") == std::string::npos ? std::string() : line->substr(line->find("; carried:"));
+    check(read.find("image[0].format 0x7->0x16") != std::string::npos, (std::string("the image format the module generator reads was not listed as read: ") + *line).c_str());
+    check(read.find("image[0].dword") == std::string::npos && carried.find("image[0].dword0 0xfbb90900->0x1056e440") != std::string::npos, (std::string("an image address was listed as read, or not as carried: ") + *line).c_str());
+    check(read.find("image[0].tile-mode") == std::string::npos && carried.find("image[0].tile-mode 0x18->0x5") != std::string::npos, (std::string("the tiling mode of an image that is not stored packed was listed as read: ") + *line).c_str());
+    check(read.find("image[0].extent") == std::string::npos, (std::string("the extent of an image no gather reads was listed as read: ") + *line).c_str());
+    check(read.find("buffer[") == std::string::npos && carried.find("buffer[0].dword0") != std::string::npos && carried.find("buffer[1].dword2 0x100000->0x8000") != std::string::npos, (std::string("an aligned buffer base or a read-only buffer size was listed as read: ") + *line).c_str());
+    const auto misaligned = note(0xc, snapshot(0x51b45902u, 0xb373cf00u, 0x8000u, second));
+    check(misaligned.has_value() && misaligned->find("buffer[0].misalignment 0x0->0x2") != std::string::npos && misaligned->substr(0, misaligned->find("; carried:")).find("buffer[0].misalignment") != std::string::npos, (std::string("the base misalignment of a written buffer was not listed as read: ") + misaligned.value_or(std::string("no line"))).c_str());
+    check(misaligned->find("in 1 inputs the module generator reads") != std::string::npos, (std::string("the misaligned written buffer was not the only read input: ") + *misaligned).c_str());
 }
 
 void testContextRegRmw() {
@@ -3701,6 +3755,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "compute-variant-log") {
             testComputeVariantLog();
+            testComputeVariantReadFields();
             std::puts("PM4 compute variant log test passed");
             return 0;
         }
