@@ -1,0 +1,10 @@
+if(BUILD_TESTING)
+    add_dependencies(agc_driver_compute_compile_helper_tests agc_compute_pipeline_replay)
+    set_tests_properties(agc_driver_compute_compile_helper PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COMPUTE_COMPILE_HELPER=$<TARGET_FILE:agc_compute_pipeline_replay>;APS5_COMPUTE_COMPILE_HELPER_MIN_WORDS=0;APS5_COMPUTE_COMPILE_HELPER_JOBS=2"
+        SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_compute_compile_helper PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()

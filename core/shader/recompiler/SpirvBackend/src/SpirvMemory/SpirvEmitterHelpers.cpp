@@ -61,7 +61,7 @@ std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& 
         workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : derivativeDefault,
         workgroup.threadsNum[2] != 0u ? workgroup.threadsNum[2] : 1u};
     if (spannedWave) {
-        size = {64u, 1u, 1u};
+        size = {size[0] * size[1] * size[2], 1u, 1u};
     }
     if (laneCount == 2u) {
         size = {((size[0] * size[1] * size[2] + 63u) / 64u) * 32u, 1u, 1u};
