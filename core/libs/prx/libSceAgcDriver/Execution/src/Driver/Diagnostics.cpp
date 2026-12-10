@@ -188,12 +188,19 @@ void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const
     if (found == requests.end()) return;
     const auto request = std::move(found->second);
     requests.erase(found);
-    if (result == nullptr) return;
+    if (result == nullptr) {
+        NoteAheadPrebuild(AheadPrebuild::Unreached);
+        return;
+    }
     if (request.address != address || (request.result.get() != result && !(Graphics::DescribedPipelineIdentity(*request.result) == Graphics::DescribedPipelineIdentity(*result)))) NoteAheadPrebuild(AheadPrebuild::Mismatched);
+    else NoteAheadPrebuild(AheadPrebuild::Used);
 }
 
 void ForgetAheadPrebuildRequests() {
-    AheadPrebuildRequests().clear();
+    auto& requests = AheadPrebuildRequests();
+    if (requests.empty()) return;
+    aheadPrebuilds[static_cast<std::size_t>(AheadPrebuild::Unreached)].fetch_add(requests.size(), std::memory_order_relaxed);
+    requests.clear();
 }
 
 SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}

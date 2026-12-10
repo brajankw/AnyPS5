@@ -486,9 +486,12 @@ void Driver::reportGroupCapture(std::uint32_t queue) {
     const auto present = AheadPrebuilds(AheadPrebuild::Present);
     const auto failed = AheadPrebuilds(AheadPrebuild::Failed);
     const auto mismatched = AheadPrebuilds(AheadPrebuild::Mismatched);
+    const auto used = AheadPrebuilds(AheadPrebuild::Used);
+    const auto unreached = AheadPrebuilds(AheadPrebuild::Unreached);
     const auto pipelines = VulkanDevice::ComputePipelineCounts();
-    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] compute prebuilds requested ahead since start: %llu requested, %llu prebuilt, %llu found built, %llu failed, %llu waiting or left to their dispatch, %llu whose dispatch used another program or variant; compute pipelines since start: %llu created, %llu ahead, %llu joined at use\n",
+    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] compute prebuilds requested ahead since start: %llu requested, %llu prebuilt, %llu found built, %llu failed, %llu waiting or left to their dispatch, %llu whose dispatch used another program or variant, %llu whose dispatch used the same variant, %llu no dispatch compared (skipped, without a module, or forgotten when their submission ended or its commands were refreshed); compute pipelines since start: %llu created, %llu ahead, %llu joined at use\n",
                                          static_cast<unsigned long long>(requested), static_cast<unsigned long long>(built), static_cast<unsigned long long>(present), static_cast<unsigned long long>(failed), static_cast<unsigned long long>(requested - std::min(requested, built + present + failed)), static_cast<unsigned long long>(mismatched),
+                                         static_cast<unsigned long long>(used), static_cast<unsigned long long>(unreached),
                                          static_cast<unsigned long long>(pipelines.created), static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.joined));
 }
 

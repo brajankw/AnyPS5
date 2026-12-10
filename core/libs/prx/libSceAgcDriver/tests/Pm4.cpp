@@ -307,6 +307,27 @@ void testAheadPrebuildMismatches() {
     ForgetAheadPrebuildRequests();
     NoteAheadPrebuildUse(20u, 0x1000u, result(2u).get());
     check(mismatched() == start + 2u, "a request ahead outlived its submission");
+    const auto used = [] { return AheadPrebuilds(AheadPrebuild::Used); };
+    const auto unreached = [] { return AheadPrebuilds(AheadPrebuild::Unreached); };
+    const auto usedStart = used();
+    const auto unreachedStart = unreached();
+    NoteAheadPrebuildRequest(24u, 0x1000u, first);
+    NoteAheadPrebuildUse(24u, 0x1000u, first.get());
+    NoteAheadPrebuildRequest(24u, 0x1000u, first);
+    NoteAheadPrebuildUse(24u, 0x1000u, result(1u).get());
+    check(used() == usedStart + 2u && mismatched() == start + 2u, "a dispatch that used the variant requested ahead was not counted as using it");
+    NoteAheadPrebuildRequest(28u, 0x1000u, first);
+    NoteAheadPrebuildUse(28u, 0x1000u, result(2u).get());
+    check(used() == usedStart + 2u && mismatched() == start + 3u, "a dispatch that used another variant was counted as using the one requested ahead");
+    NoteAheadPrebuildRequest(32u, 0x1000u, first);
+    NoteAheadPrebuildUse(32u, 0x1000u, nullptr);
+    check(unreached() == unreachedStart + 1u, "a request whose dispatch had no module was not counted as unreached");
+    NoteAheadPrebuildRequest(36u, 0x1000u, first);
+    NoteAheadPrebuildRequest(40u, 0x2000u, first);
+    ForgetAheadPrebuildRequests();
+    check(unreached() == unreachedStart + 3u, "requests forgotten before their dispatch were not counted as unreached");
+    ForgetAheadPrebuildRequests();
+    check(unreached() == unreachedStart + 3u && used() == usedStart + 2u, "forgetting no requests changed the counts");
 }
 
 void testContextRegRmw() {

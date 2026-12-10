@@ -41,7 +41,7 @@ bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::chrono::milliseconds AsyncDispatchWait();
 std::chrono::milliseconds AsyncComputeWait();
-enum class AheadPrebuild : std::size_t { Requested, Built, Present, Failed, Mismatched, Count };
+enum class AheadPrebuild : std::size_t { Requested, Built, Present, Failed, Mismatched, Used, Unreached, Count };
 void NoteAheadPrebuild(AheadPrebuild what);
 std::uint64_t AheadPrebuilds(AheadPrebuild what);
 void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<const ShaderRecompiler::RecompileResult> result);
