@@ -404,6 +404,7 @@ private:
         append(key, value.float16WidenNans);
         append(key, value.float16NarrowNans);
         append(key, value.float16HostNans);
+        append(key, value.nativeOrderedF32Compare);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);

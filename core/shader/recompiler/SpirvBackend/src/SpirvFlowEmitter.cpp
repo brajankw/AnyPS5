@@ -1521,6 +1521,29 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     };
     bool anySource = false;
     for (std::uint32_t index = 0; index < count; ++index) anySource = anySource || mayBeNan(index);
+    const auto repeatsEarlier = [&](std::uint32_t index) {
+        for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
+            if (sources[earlier] == sources[index]) return true;
+        }
+        return false;
+    };
+    const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
+    if (state.nativeOrderedF32Compare) {
+        const auto f32 = TypeF32(state);
+        const auto resultNan = Unary(state, spv::OpIsNan, boolean, result);
+        if (!anySource) return Select(state, f32, resultNan, ConstantF32(state, 0xffc00000u), result);
+        auto propagated = ConstantF32(state, 0xffc00000u);
+        for (auto index = count; index-- > 0u;) {
+            if (!mayBeNan(index) || repeatsEarlier(index)) continue;
+            const IrValue* source = inst.Argument(3u + index)->Resolve();
+            const auto sourceF32 = source->HasImmediate() ? ConstantF32(state, source->ImmediateU32()) : sources[index];
+            auto selected = source->HasImmediate() ? ConstantBool(state, true) : Unary(state, spv::OpIsNan, boolean, sourceF32);
+            if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
+            propagated = Select(state, f32, selected, sourceF32, propagated);
+        }
+        if (quiet) propagated = Unary(state, spv::OpBitcast, f32, Binary(state, spv::OpBitwiseOr, u32, Unary(state, spv::OpBitcast, u32, propagated), ConstantU32(state, 0x00400000u)));
+        return Select(state, f32, resultNan, propagated, result);
+    }
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
     const auto resultNan = isNan(bits);
     if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
@@ -1531,13 +1554,6 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     state.module.AddFunction(spv::OpBranchConditional, resultNan, propagate, merge);
     EmitLabel(state, propagate);
     auto propagated = ConstantU32(state, 0xffc00000u);
-    const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
-    const auto repeatsEarlier = [&](std::uint32_t index) {
-        for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
-            if (sources[earlier] == sources[index]) return true;
-        }
-        return false;
-    };
     for (auto index = count; index-- > 0u;) {
         if (!mayBeNan(index) || repeatsEarlier(index)) continue;
         const IrValue* source = inst.Argument(3u + index)->Resolve();

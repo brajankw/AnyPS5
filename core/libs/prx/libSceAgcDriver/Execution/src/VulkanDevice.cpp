@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16ConversionProbe.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Float32OrderedCompareProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Float16NanProbe.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FloatFlushProbe.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -900,6 +901,7 @@ struct VulkanDevice::State {
     bool float32DenormPreserve = false;
     bool float16HostNanCandidate = false;
     bool float16HostNans = false;
+    bool nativeOrderedF32Compare = false;
     bool detileWordGroupsFaulty = false;
     bool probingFloatControls = false;
     bool demoteToHelperInvocation = false;
@@ -3606,6 +3608,18 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->float16HostNans = probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f16 NaN results with IEEE_MODE clear: %s (%u of %u probe results differ from the selected NaN, %.0f ms)\n", state->float16HostNans ? "host" : "selected", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
+    if (std::getenv("APS5_NO_NATIVE_F32_COMPARE") == nullptr) {
+        const auto probeStart = std::chrono::steady_clock::now();
+        state->probingFloatControls = true;
+        const auto probe = ProbeFloat32OrderedCompare(*this, Target());
+        state->probingFloatControls = false;
+        state->nativeOrderedF32Compare = probe.mismatches == 0u;
+        if (probe.first) {
+            std::fprintf(stderr, "[float-controls] f32 ordered compares and NaN checks: emulated (%u of %u probe results differ, first lane=%u word=%u emulated=0x%08x native=0x%08x, %.0f ms)\n", probe.mismatches, probe.compared, probe.first->lane, probe.first->word, probe.first->emulated, probe.first->native, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        } else {
+            std::fprintf(stderr, "[float-controls] f32 ordered compares and NaN checks: native (0 of %u probe results differ, %.0f ms)\n", probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
+        }
+    }
     rdnaProbeShaders.reset();
     // A device without a window is usually replaced by the window's device before the title draws
     // (Driver::AttachWindow): its replay starts at its first draw or dispatch instead, so the
@@ -6077,6 +6091,7 @@ ShaderRecompiler::SpirvTarget VulkanDevice::Target() const {
     target.float32DenormPreserve = state->float32DenormPreserve;
     target.float16WidenNans = state->float16WidenNans;
     target.float16NarrowNans = state->float16NarrowNans;
+    target.nativeOrderedF32Compare = state->nativeOrderedF32Compare;
     return target;
 }
 
