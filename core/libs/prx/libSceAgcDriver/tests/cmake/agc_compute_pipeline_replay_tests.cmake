@@ -20,7 +20,11 @@ if(BUILD_TESTING)
             -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/capture-tests
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ComputePipelineWarmFailure.cmake)
     set_tests_properties(agc_compute_pipeline_warm_failure PROPERTIES TIMEOUT 300 SKIP_REGULAR_EXPRESSION "compute pipeline warm failure: skipped")
+    add_test(NAME agc_compute_pipeline_replay_exit_report COMMAND agc_compute_pipeline_replay
+            ${CMAKE_CURRENT_BINARY_DIR}/capture-tests/missing-capture.aps5cp --cache-out ${CMAKE_CURRENT_BINARY_DIR}/capture-tests/missing-capture.vkcache --no-validate --exact-specialization)
+    set_tests_properties(agc_compute_pipeline_replay_exit_report PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "compute pipeline replay: exits with code 1 while reading the capture")
     if(WIN32)
-        set_tests_properties(agc_compute_pipeline_warm_failure PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_compute_pipeline_warm_failure agc_compute_pipeline_replay_exit_report PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

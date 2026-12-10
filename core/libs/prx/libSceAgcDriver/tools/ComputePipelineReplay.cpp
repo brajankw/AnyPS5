@@ -8,7 +8,9 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -32,6 +34,34 @@
 namespace {
 
 constexpr std::size_t MaxImportedCacheBytes = std::size_t{4} << 30u;
+
+std::atomic<const char*> stage{"starting"};
+std::atomic<bool> leavingMain{false};
+
+void Stage(const char* what) {
+    stage.store(what, std::memory_order_release);
+}
+
+void ReportExitOutsideMain() {
+    if (leavingMain.load(std::memory_order_acquire)) return;
+    std::fprintf(stderr, "compute pipeline replay: the process is exiting through exit() while %s, not from main\n", stage.load(std::memory_order_acquire));
+    std::fflush(stderr);
+}
+
+[[noreturn]] void ReportTerminate() {
+    std::fprintf(stderr, "compute pipeline replay: std::terminate was called while %s\n", stage.load(std::memory_order_acquire));
+    std::fflush(stderr);
+    std::abort();
+}
+
+int Leave(int code) {
+    if (code != 0) {
+        std::fprintf(stderr, "compute pipeline replay: exits with code %d while %s\n", code, stage.load(std::memory_order_acquire));
+        std::fflush(stderr);
+    }
+    leavingMain.store(true, std::memory_order_release);
+    return code;
+}
 
 struct Options {
     std::filesystem::path source;
@@ -389,9 +419,7 @@ int WarmCaptures(const Options& options, const char* argv0, std::vector<std::fil
     return 0;
 }
 
-}
-
-int main(int argc, char** argv) {
+int Run(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect] [--no-validate] [--exact-specialization]\n"
                      "agc_compute_pipeline_replay --merge-caches FILE [FILE ...] --cache-out FILE [--apvp] [--replace]\n"
@@ -403,6 +431,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
+        Stage("parsing the arguments");
         const auto options = Parse(argc, argv);
         if (!options.fixtureDirectory.empty()) {
             std::cout << AgcDriver::ComputePipelineFixture().Write(options.fixtureDirectory).string() << '\n';
@@ -416,10 +445,12 @@ int main(int argc, char** argv) {
             }
             std::sort(captures.begin(), captures.end());
             if (captures.empty()) throw std::runtime_error("no .aps5cp captures found in " + options.warmDirectory.string());
+            Stage("warming captures");
             return WarmCaptures(options, argv[0], std::move(captures), started);
         }
         if (!options.warmJournal.empty()) {
             const auto started = std::chrono::steady_clock::now();
+            Stage("reading the journal");
             const auto entries = AgcDriver::Graphics::ReadJournalComputePipelines(options.warmJournal);
             std::error_code tempError;
             const auto tempRoot = std::filesystem::temp_directory_path(tempError);
@@ -451,9 +482,11 @@ int main(int argc, char** argv) {
             std::sort(captures.begin(), captures.end());
             captures.erase(std::unique(captures.begin(), captures.end()), captures.end());
             if (captures.empty()) throw std::runtime_error("no matching compute pipelines found in " + options.warmJournal.string());
+            Stage("warming journal captures");
             return WarmCaptures(options, argv[0], std::move(captures), started);
         }
         if (options.mergeCaches) {
+            Stage("merging caches");
             std::vector<std::vector<std::byte>> buffers;
             buffers.reserve(options.mergeInputs.size());
             std::vector<std::span<const std::byte>> views;
@@ -477,17 +510,23 @@ int main(int argc, char** argv) {
         const bool statisticsEnabled = statistics != nullptr && std::string_view(statistics) != "0" && *statistics != '\0';
         if (options.inspect && !statisticsEnabled) throw std::runtime_error("--inspect requires APS5_PIPELINE_STATS=1");
         if (!options.inspect && statisticsEnabled) throw std::runtime_error("unset APS5_PIPELINE_STATS before benchmarking");
+        Stage("reading the capture");
         auto capture = options.fixture ? AgcDriver::ComputePipelineFixture() : AgcDriver::ComputePipelineCapture::Read(options.source);
         if (!options.inspect && (capture.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0) throw std::runtime_error("capture requests pipeline statistics; capture again with APS5_PIPELINE_STATS disabled");
+        Stage("reading the cache");
         const auto cache = ReadCache(options.cacheIn);
+        Stage("creating the device");
         AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+        Stage("compiling the pipeline");
         const auto replay = [&] {
             if (!options.inspect) return device.ReplayComputePipeline(capture, cache, options.validateSpirv, !options.cacheOut.empty(), options.exactSpecialization);
             auto inspection = capture;
             inspection.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
             return device.ReplayComputePipeline(inspection, cache, options.validateSpirv, !options.cacheOut.empty(), options.exactSpecialization);
         }();
+        Stage("writing the cache");
         if (!options.cacheOut.empty()) WriteBytes(options.cacheOut, replay.cache);
+        Stage("writing the report");
         const auto report = Report(options, capture, replay);
         if (!options.output.empty()) WriteBytes(options.output, std::as_bytes(std::span(report.data(), report.size())));
         std::cout << report;
@@ -496,4 +535,12 @@ int main(int argc, char** argv) {
         std::cerr << "compute pipeline replay: " << error.what() << '\n';
         return 1;
     }
+}
+
+}
+
+int main(int argc, char** argv) {
+    std::set_terminate(&ReportTerminate);
+    std::atexit(&ReportExitOutsideMain);
+    return Leave(Run(argc, argv));
 }
