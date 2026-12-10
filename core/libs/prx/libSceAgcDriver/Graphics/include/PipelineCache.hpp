@@ -85,6 +85,7 @@ public:
     PipelineCache& operator=(const PipelineCache&) = delete;
     VkPipelineCache Handle() const { return cache; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
+    bool MergeCache(VkPipelineCache source);
     void SaveNow();
     [[nodiscard]] PipelineCacheSaveOutcome Publish();
     void SaveUnlessBusy();
@@ -94,6 +95,8 @@ public:
     static std::uint64_t LoadedBytes();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
+    static std::span<const std::byte> UnwrapFilePayload(std::span<const std::byte> bytes);
+    static std::vector<std::byte> WrapFilePayload(std::span<const std::byte> payload);
 
     friend struct PipelineCacheTestAccess;
 

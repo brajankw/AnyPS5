@@ -1,5 +1,7 @@
 #include "../tools/ComputePipelineFixture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +63,14 @@ int main() {
         const auto imported = device->ReplayComputePipeline(decoded, fresh.cache);
         CheckResult(imported);
         Require(imported.initialCacheBytes == fresh.cache.size(), "replay did not import the supplied cache");
+        const auto wrapped = AgcDriver::Graphics::PipelineCache::WrapFilePayload(fresh.cache);
+        const auto unwrapped = AgcDriver::Graphics::PipelineCache::UnwrapFilePayload(wrapped);
+        Require(unwrapped.size() == fresh.cache.size() && std::equal(unwrapped.begin(), unwrapped.end(), fresh.cache.begin()), "APVP pipeline cache wrap/unwrap changed payload");
+        const std::array<std::span<const std::byte>, 2> mergeInputs{fresh.cache, imported.cache};
+        const auto merged = device->MergePipelineCaches(mergeInputs);
+        Require(merged.size() >= 32, "merged pipeline cache was empty");
+        const auto fromMerged = device->ReplayComputePipeline(decoded, merged, false, false, true);
+        Require(fromMerged.initialCacheBytes == merged.size(), "replay did not import the merged cache");
         Require(fresh.deviceId == imported.deviceId && fresh.driverVersion == imported.driverVersion && fresh.pipelineCacheUuid == imported.pipelineCacheUuid, "replay device identity changed");
         Require(capture.Encode() == encoded, "replay modified the captured pipeline");
         auto corrupt = fresh.cache;

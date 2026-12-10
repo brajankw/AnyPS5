@@ -126,7 +126,9 @@ public:
     [[nodiscard]] RetranslatedBuild BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     [[nodiscard]] RetranslatedBuild BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout);
     void FinishRetranslatedBuilds();
-    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
+    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true, bool exactSpecialization = false);
+    std::vector<bool> ProbeCachedComputePipelines(std::span<const std::filesystem::path> capturePaths, std::span<const std::byte> initialCache, bool exactSpecialization = false);
+    std::vector<std::byte> MergePipelineCaches(std::span<const std::span<const std::byte>> inputs);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
     // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
@@ -148,6 +150,7 @@ public:
     [[nodiscard]] Graphics::PipelineCacheSaveOutcome PublishPipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
+    std::uint64_t ComputePipelinesCompiledByHelper() const;
     ~VulkanDevice();
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;

@@ -679,6 +679,43 @@ bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std
     return available - held >= reserve || putOffInARow >= PutOffsBeforeForcedSave;
 }
 
+bool PipelineCache::MergeCache(VkPipelineCache source) {
+    if (cache == VK_NULL_HANDLE || source == VK_NULL_HANDLE) return false;
+    {
+        auto synchronizationLock = synchronization.LockForSnapshot();
+        const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, cache, 1, &source);
+        if (result != VK_SUCCESS) return false;
+    }
+    if (!path.empty()) {
+        {
+            std::lock_guard guard(mutex);
+            skippedSave.store(true, std::memory_order_release);
+        }
+        wake.notify_all();
+    }
+    return true;
+}
+
+std::span<const std::byte> PipelineCache::UnwrapFilePayload(std::span<const std::byte> bytes) {
+    if (bytes.size() < sizeof(FileHeader)) return bytes;
+    FileHeader header{};
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    if (header.magic != FileMagic) return bytes;
+    if (header.format != FileFormat) throw std::runtime_error("unsupported pipeline cache file format");
+    if (header.dataBytes != bytes.size() - sizeof(FileHeader)) throw std::runtime_error("truncated pipeline cache file");
+    const auto payload = bytes.subspan(sizeof(FileHeader));
+    if (ShaderRecompiler::HashBytes(payload) != header.dataHash) throw std::runtime_error("pipeline cache file checksum mismatch");
+    return payload;
+}
+
+std::vector<std::byte> PipelineCache::WrapFilePayload(std::span<const std::byte> payload) {
+    std::vector<std::byte> wrapped(sizeof(FileHeader) + payload.size());
+    const FileHeader header{FileMagic, FileFormat, payload.size(), ShaderRecompiler::HashBytes(payload)};
+    std::memcpy(wrapped.data(), &header, sizeof(header));
+    if (!payload.empty()) std::memcpy(wrapped.data() + sizeof(header), payload.data(), payload.size());
+    return wrapped;
+}
+
 void PipelineCache::SaveNow() {
     save(false, true);
 }
