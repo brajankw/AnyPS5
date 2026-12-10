@@ -37,9 +37,12 @@ std::uint32_t High(const void* pointer) {
 }
 
 constexpr const char* FailingHelperMessage = "compute compile helper test: the helper failed on purpose";
+constexpr const char* FailingHelperOutput = "compute compile helper test: a line the helper printed to its standard output";
 constexpr int FailingHelperCode = 0x2a;
 
 int FailAsHelper() {
+    std::printf("%s\n", FailingHelperOutput);
+    std::fflush(stdout);
     std::fprintf(stderr, "%s\n", FailingHelperMessage);
     return FailingHelperCode;
 }
@@ -58,6 +61,7 @@ int CheckFailingHelperReason(const char* self) {
     Require(!ran, "a helper that exited with code 0x2a was reported as finished");
     Require(error.find("code 0x2a") != std::string::npos, "the helper failure does not name exit code 0x2a: " + error);
     Require(error.find(FailingHelperMessage) != std::string::npos, "the helper failure does not carry the helper's stderr: " + error);
+    Require(error.find(FailingHelperOutput) != std::string::npos, "the helper failure does not carry what the helper printed to its standard output: " + error);
     std::cout << "compute compile helper failure reason: " << error << '\n';
     return 0;
 }

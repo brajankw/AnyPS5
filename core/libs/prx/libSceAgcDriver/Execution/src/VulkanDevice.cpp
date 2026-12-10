@@ -737,7 +737,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     if (redirect) {
         startup.dwFlags = STARTF_USESTDHANDLES;
         startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        startup.hStdOutput = nullOut != INVALID_HANDLE_VALUE ? nullOut : GetStdHandle(STD_OUTPUT_HANDLE);
+        startup.hStdOutput = errorOut != INVALID_HANDLE_VALUE ? errorOut : nullOut != INVALID_HANDLE_VALUE ? nullOut : GetStdHandle(STD_OUTPUT_HANDLE);
         startup.hStdError = errorOut != INVALID_HANDLE_VALUE ? errorOut : GetStdHandle(STD_ERROR_HANDLE);
     }
     PROCESS_INFORMATION process{};
@@ -776,15 +776,14 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     if (child == 0) {
         unsetenv("APS5_COMPUTE_COMPILE_HELPER");
         unsetenv("APS5_PIPELINE_STATS");
-        const int devNull = open("/dev/null", O_WRONLY);
-        if (devNull >= 0) {
-            dup2(devNull, STDOUT_FILENO);
-            close(devNull);
-        }
         const int errorOut = open(errorStr.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (errorOut >= 0) {
+            dup2(errorOut, STDOUT_FILENO);
             dup2(errorOut, STDERR_FILENO);
             close(errorOut);
+        } else if (const int devNull = open("/dev/null", O_WRONLY); devNull >= 0) {
+            dup2(devNull, STDOUT_FILENO);
+            close(devNull);
         }
         std::string helperStr = helper.string();
         std::string captureStr = capturePath.string();
