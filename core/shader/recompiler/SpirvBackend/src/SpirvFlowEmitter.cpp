@@ -486,14 +486,30 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::UndefU16: return Invoke(EmitUndefU16, ctx, inst);
         case IrOpcode::UndefU32: return Invoke(EmitUndefU32, ctx, inst);
         case IrOpcode::UndefU64: return Invoke(EmitUndefU64, ctx, inst);
-        case IrOpcode::BitCastU16F16: return Invoke(EmitBitCastU16F16, ctx, inst);
-        case IrOpcode::BitCastF16U16: return Invoke(EmitBitCastF16U16, ctx, inst);
+        case IrOpcode::BitCastU16F16:
+        case IrOpcode::BitCastF16U16:
+        case IrOpcode::ConvertU32U16:
+        case IrOpcode::ConvertU32U8:
+            ctx.Define(inst, ctx.Arg(inst, 0));
+            return;
         case IrOpcode::BitCastU32F32: return Invoke(EmitBitCastU32F32, ctx, inst);
         case IrOpcode::BitCastF32U32: return Invoke(EmitBitCastF32U32, ctx, inst);
-        case IrOpcode::ConvertU16U32: return Invoke(EmitConvertU16U32, ctx, inst);
-        case IrOpcode::ConvertU32U16: return Invoke(EmitConvertU32U16, ctx, inst);
-        case IrOpcode::ConvertU8U32: return Invoke(EmitConvertU8U32, ctx, inst);
-        case IrOpcode::ConvertU32U8: return Invoke(EmitConvertU32U8, ctx, inst);
+        case IrOpcode::ConvertU16U32: {
+            const IrValue* src = inst.Argument(0)->Resolve();
+            if (src->Opcode() == IrOpcode::BitFieldUExtract && src->ArgumentCount() >= 3u && src->Argument(2)->Resolve()->HasImmediate() && src->Argument(2)->Resolve()->ImmediateU32() <= 16u) {
+                ctx.Define(inst, ctx.Arg(inst, 0));
+                return;
+            }
+            return Invoke(EmitConvertU16U32, ctx, inst);
+        }
+        case IrOpcode::ConvertU8U32: {
+            const IrValue* src = inst.Argument(0)->Resolve();
+            if (src->Opcode() == IrOpcode::BitFieldUExtract && src->ArgumentCount() >= 3u && src->Argument(2)->Resolve()->HasImmediate() && src->Argument(2)->Resolve()->ImmediateU32() <= 8u) {
+                ctx.Define(inst, ctx.Arg(inst, 0));
+                return;
+            }
+            return Invoke(EmitConvertU8U32, ctx, inst);
+        }
         case IrOpcode::ConvertF32F16: return Invoke(EmitConvertF32F16, ctx, inst);
         case IrOpcode::ConvertF16F32: return Invoke(EmitConvertF16F32, ctx, inst);
         case IrOpcode::ConvertS32F32: return Invoke(EmitConvertS32F32, ctx, inst);

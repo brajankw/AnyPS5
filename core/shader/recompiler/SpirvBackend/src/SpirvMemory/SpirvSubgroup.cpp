@@ -100,9 +100,8 @@ namespace ShaderRecompiler
             const auto half = state.module.AllocateId();
             state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), half, native, 0u);
             const auto parityVariable = SpannedBallotParity(state);
-            const auto parity = state.module.AllocateId();
-            state.module.AddFunction(spv::OpLoad, TypeU32(state), parity, parityVariable);
-            const auto base = EmitBinaryU32(state, spv::OpShiftLeftLogical, EmitBinaryU32(state, spv::OpBitwiseAnd, parity, ConstantU32(state, 1u)), ConstantU32(state, 1u));
+            const auto base = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), base, parityVariable);
             const auto own = EmitAddU32(state, base, EmitBinaryU32(state, spv::OpShiftRightLogical, lane, ConstantU32(state, 5u)));
             state.module.AddFunction(spv::OpAtomicStore, SpannedBallotSlot(state, own), ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, spv::MemorySemanticsMaskNone), half);
             SpannedBarrier(state);
@@ -110,7 +109,7 @@ namespace ShaderRecompiler
             state.module.AddFunction(spv::OpLoad, TypeU32(state), low, SpannedBallotSlot(state, base));
             const auto high = state.module.AllocateId();
             state.module.AddFunction(spv::OpLoad, TypeU32(state), high, SpannedBallotSlot(state, EmitBinaryU32(state, spv::OpBitwiseOr, base, ConstantU32(state, 1u))));
-            state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, parity, ConstantU32(state, 1u)));
+            state.module.AddFunction(spv::OpStore, parityVariable, EmitBinaryU32(state, spv::OpBitwiseXor, base, ConstantU32(state, 2u)));
             state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4u), result, low, high, ConstantU32(state, 0u), ConstantU32(state, 0u));
         }
 

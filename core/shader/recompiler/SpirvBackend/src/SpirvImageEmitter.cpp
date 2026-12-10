@@ -69,8 +69,8 @@ std::uint32_t RuntimeImageSwizzleMode(SpirvEmitterState& state, std::uint32_t re
     return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, 20u)), 0x1fu);
 }
 
-std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, std::uint32_t selector, const std::array<std::uint32_t, 4>& components) {
-    auto result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, 1u), ConstantU32(state, 0u));
+std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, std::uint32_t selector, const std::array<std::uint32_t, 4>& components, std::uint32_t oneBits = 1u) {
+    auto result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, oneBits), ConstantU32(state, 0u));
     for (std::uint32_t index = 0u; index < components.size(); ++index) result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, index + 4u)), components[index], result);
     return result;
 }
@@ -815,10 +815,10 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
         components[component] = components[component % info.componentCount];
     }
     std::uint32_t selected[4] = {};
+    const auto oneBits = FormattedConstantBits(info, SpirvFormattedSourceKind::One);
     for (std::uint32_t component = 0; component < 4u; component++) {
         const auto selector = RuntimeImageSwizzle(state, access.mem.resource, component);
-        const auto value = RuntimeSwizzledComponent(state, selector, components);
-        selected[component] = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, FormattedConstantBits(info, SpirvFormattedSourceKind::One)), value);
+        selected[component] = RuntimeSwizzledComponent(state, selector, components, oneBits);
     }
     const auto result = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, selected[0], selected[1], selected[2], selected[3]);
