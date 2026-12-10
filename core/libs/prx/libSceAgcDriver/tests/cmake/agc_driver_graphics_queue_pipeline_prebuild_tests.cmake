@@ -35,8 +35,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_indirect_checked_off PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_CHECKED_INDIRECT_PREBUILD=1" SKIP_RETURN_CODE 77)
     add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_module_hook COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests module-hook)
     set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_module_hook PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77)
+    add_test(NAME agc_driver_graphics_queue_pipeline_prebuild_memory_refused COMMAND agc_driver_graphics_queue_pipeline_prebuild_tests memory-refused)
+    set_tests_properties(agc_driver_graphics_queue_pipeline_prebuild_memory_refused PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_COMPILE_RESERVE_MB=17592186044415" SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(
+            agc_driver_graphics_queue_pipeline_prebuild_memory_refused
             agc_driver_graphics_queue_pipeline_prebuild_module_hook
             agc_driver_graphics_queue_pipeline_prebuild_indirect
             agc_driver_graphics_queue_pipeline_prebuild_indirect_off

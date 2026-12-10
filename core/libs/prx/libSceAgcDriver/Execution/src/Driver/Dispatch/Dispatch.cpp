@@ -846,11 +846,18 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                         slot->Settle(result, requested);
                         if (!requested) return;
                         NoteAheadPrebuild(AheadPrebuild::Requested);
-                        auto outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
-                        try { outcome = localDevice->PrebuildComputePipeline(*result, address); } catch (...) {}
-                        if (outcome == VulkanDevice::ComputePrebuildOutcome::Built) NoteAheadPrebuild(AheadPrebuild::Built);
-                        else if (outcome == VulkanDevice::ComputePrebuildOutcome::Present) NoteAheadPrebuild(AheadPrebuild::Present);
-                        else if (outcome == VulkanDevice::ComputePrebuildOutcome::Failed) NoteAheadPrebuild(AheadPrebuild::Failed);
+                        try {
+                            SubmitComputePrebuild([localDevice, result, address] {
+                                auto outcome = VulkanDevice::ComputePrebuildOutcome::Failed;
+                                try { outcome = localDevice->PrebuildComputePipeline(*result, address); } catch (...) {}
+                                if (outcome == VulkanDevice::ComputePrebuildOutcome::Built) NoteAheadPrebuild(AheadPrebuild::Built);
+                                else if (outcome == VulkanDevice::ComputePrebuildOutcome::Present) NoteAheadPrebuild(AheadPrebuild::Present);
+                                else if (outcome == VulkanDevice::ComputePrebuildOutcome::Failed) NoteAheadPrebuild(AheadPrebuild::Failed);
+                            });
+                        } catch (...) {
+                            localDevice->AbandonComputePipelineAhead(*result);
+                            NoteAheadPrebuild(AheadPrebuild::Failed);
+                        }
                     });
                 } catch (...) {
                     EndAheadModule();

@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -262,14 +263,15 @@ int main(int argc, char** argv) {
         const bool condExec = argc == 2 && std::string_view(argv[1]) == "cond-exec";
         const bool indirect = argc == 2 && std::string_view(argv[1]) == "indirect";
         const bool moduleHook = argc == 2 && std::string_view(argv[1]) == "module-hook";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect || moduleHook, "unknown prebuild fixture mode");
+        const bool memoryRefused = argc == 2 && std::string_view(argv[1]) == "memory-refused";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect || moduleHook || memoryRefused, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
             output = std::make_shared<ReadyOutput>(eopFlip);
             AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
         }
-        const bool prebuild = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr && !(indirect && std::getenv("APS5_NO_CHECKED_INDIRECT_PREBUILD") != nullptr);
+        const bool prebuild = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr && !(indirect && std::getenv("APS5_NO_CHECKED_INDIRECT_PREBUILD") != nullptr) && !memoryRefused;
         Prepare(Slots[2], 0x9abcu);
         std::vector<std::uint32_t> warm;
         DispatchSlot(warm, Slots[2], ReaderCode.data());
@@ -363,6 +365,14 @@ int main(int argc, char** argv) {
         while (VulkanDevice::ComputePipelineCounts().created < before.created + 1 && std::chrono::steady_clock::now() - start < limit) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const auto waiting = VulkanDevice::ComputePipelineCounts();
         Require(Slots[1].done == 0, "the dispatch behind the wait ran before the wait passed");
+        if (memoryRefused) {
+            const auto observed = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (std::chrono::steady_clock::now() < observed) {
+                Require(AgcDriver::DriverDetail::AheadModulesInFlight() <= AgcDriver::DriverDetail::MaxAheadModules, "the count of modules made ahead went past its limit while a build ahead waited for host memory: " + std::to_string(AgcDriver::DriverDetail::AheadModulesInFlight()));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            Require(AgcDriver::DriverDetail::AheadModulesInFlight() == 0, "a module made ahead still held its place while its build waited for host memory");
+        }
         if (prebuild) {
             Require(waiting.created == before.created + 1, std::string(prepared ? "queue 0 did not build the pipeline of a new variant of a prepared program behind a wait while the worker waited: " : indirect ? "queue 0 did not build the pipeline of an indirect dispatch of a program it had not dispatched before behind a wait while the worker waited: " : "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: ") + std::to_string(waiting.created - before.created) + " pipelines created");
             Require(waiting.ahead > before.ahead, "the pipeline of the dispatch behind the wait was not built ahead");
