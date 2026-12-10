@@ -379,6 +379,10 @@ void testComputeVariantLog() {
     const auto userLine = log.Note(0x2000u, 0xc, 2, 90, false, inputs(0x100u, 0xfacu, 9));
     check(userLine.has_value() && userLine->find("user[2] 0x7->0x9") != std::string::npos && userLine->find("another front end") != std::string::npos, (std::string("a user data word that differs was not named: ") + userLine.value_or(std::string("no line"))).c_str());
     check(userLine->find("last [compute-variant] line") != std::string::npos, "the last line within the limit does not say so");
+    ComputeVariantLog sameFront(2, 2, 4);
+    check(!sameFront.Note(0x4000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)), "the first variant of a program was reported as new");
+    const auto carriedUser = sameFront.Note(0x4000u, 0xf, 1, 100, false, inputs(0x100u, 0x222u, 9));
+    check(carriedUser.has_value() && carriedUser->find("in 1 inputs the module generator reads and 1 it only carries") != std::string::npos && carriedUser->find("carried: user[2] 0x7->0x9") != std::string::npos, (std::string("a user data word that changed with the same front end was not listed as carried: ") + carriedUser.value_or(std::string("no line"))).c_str());
     check(!log.Note(0x2000u, 0xd, 2, 90, false, inputs(0x100u, 0x111u, 9)), "a line was written past the line limit");
     check(!log.Note(0x3000u, 0xa, 1, 100, false, inputs(0x100u, 0xfacu, 7)) && !log.Note(0x3000u, 0xe, 1, 100, false, inputs(0x100u, 0x222u, 7)), "a program past the program limit was tracked");
     check(ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(ComputeVariantDispatchInput::Resource1), 0)) == "rsrc1" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Table, 2, 1)) == "image-table[2].keys" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Sampler, 4, 2)) == "sampler[4].dword2", "a variant input is misnamed");

@@ -395,7 +395,8 @@ std::optional<std::string> ComputeVariantLog::Note(std::uint64_t program, std::u
         std::optional<std::uint32_t> after;
         bool read;
     };
-    const auto compare = [&](const std::vector<ComputeVariantInput>& before, std::vector<Difference>* differences, std::size_t& varying) {
+    const auto compare = [&](const std::vector<ComputeVariantInput>& before, bool sameFrontEnd, std::vector<Difference>* differences, std::size_t& varying) {
+        const auto read = [&](const ComputeVariantInput& input) { return input.read && !(sameFrontEnd && static_cast<ComputeVariantInputKind>(input.id >> 28u) == ComputeVariantInputKind::User); };
         std::pair<std::size_t, std::size_t> count{0, 0};
         const auto note = [&](Difference difference) {
             if (difference.read) ++count.first;
@@ -406,10 +407,10 @@ std::optional<std::string> ComputeVariantLog::Note(std::uint64_t program, std::u
         auto right = inputs.begin();
         while (left != before.end() || right != inputs.end()) {
             if (right == inputs.end() || (left != before.end() && left->id < right->id)) {
-                note({left->id, left->value, std::nullopt, left->read});
+                note({left->id, left->value, std::nullopt, read(*left)});
                 ++left;
             } else if (left == before.end() || right->id < left->id) {
-                note({right->id, std::nullopt, right->value, right->read});
+                note({right->id, std::nullopt, right->value, read(*right)});
                 ++right;
             } else {
                 if (left->value != right->value) {
@@ -417,7 +418,7 @@ std::optional<std::string> ComputeVariantLog::Note(std::uint64_t program, std::u
                     if (noise != state.varying.end() && ((left->value ^ right->value) & ~noise->second) == 0u) {
                         ++varying;
                     } else {
-                        note({left->id, left->value, right->value, left->read || right->read});
+                        note({left->id, left->value, right->value, read(*left) || read(*right)});
                     }
                 }
                 ++left;
@@ -443,7 +444,7 @@ std::optional<std::string> ComputeVariantLog::Note(std::uint64_t program, std::u
     std::pair<std::size_t, std::size_t> fewest{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max()};
     for (const auto& known : state.variants) {
         std::size_t varying = 0;
-        if (const auto count = compare(known.inputs, nullptr, varying); count < fewest) {
+        if (const auto count = compare(known.inputs, known.frontEnd == frontEnd, nullptr, varying); count < fewest) {
             fewest = count;
             nearest = &known;
         }
@@ -453,7 +454,7 @@ std::optional<std::string> ComputeVariantLog::Note(std::uint64_t program, std::u
         ++lines;
         std::vector<Difference> differences;
         std::size_t varying = 0;
-        const auto count = compare(nearest->inputs, &differences, varying);
+        const auto count = compare(nearest->inputs, nearest->frontEnd == frontEnd, &differences, varying);
         std::stable_partition(differences.begin(), differences.end(), [](const Difference& difference) { return difference.read; });
         char head[400];
         std::snprintf(head, sizeof(head), "[compute-variant] program 0x%llx: variant %016llx (%zu SPIR-V words, %s) is new; it differs from variant %016llx (%zu SPIR-V words, %s front end) in %zu inputs the module generator reads and %zu it only carries, leaving out %zu that also changed within one variant; read:",
