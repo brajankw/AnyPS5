@@ -1089,15 +1089,8 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     const auto exactLabel = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);
     EmitLabel(state, merge);
-    const auto* blockInfo = BlockInfoFor(state.program, state.currentBlock);
     for (std::size_t index = 0; index < suffix.size(); ++index) {
         const auto* output = suffix[index];
-        const bool terminatorUse = blockInfo != nullptr && ((blockInfo->condition != nullptr && blockInfo->condition->Resolve() == output) || (blockInfo->indirectTarget != nullptr && blockInfo->indirectTarget->Resolve() == output));
-        const bool liveOut = terminatorUse || std::any_of(output->OperandUses().begin(), output->OperandUses().end(), [&](const IrUse& use) { return !members.contains(use.user); });
-        if (!liveOut) {
-            ctx.definitions.Erase(output);
-            continue;
-        }
         const auto result = state.module.AllocateId();
         state.module.AddFunction(spv::OpPhi, TypeId(state, output->Type()), result, ctx.Def(output), fastLabel, exactIds[index], exactLabel);
         ctx.definitions.Erase(output);
