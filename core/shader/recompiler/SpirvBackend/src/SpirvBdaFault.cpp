@@ -74,6 +74,31 @@ void DefineBdaFaultFunction(SpirvEmitterState& state) {
     state.module.AddFunction(spv::OpFunctionEnd);
 }
 
+void DefineSrtGuardFunction(SpirvEmitterState& state) {
+    const auto& resources = state.program.Resources();
+    const auto& guarded = resources.guardedSrtSlots;
+    if (guarded.empty() || state.faultBufferVariable == 0) return;
+    const auto records = resources.srtGuardOffset + static_cast<std::uint32_t>(guarded.size());
+    if (records + 3u * guarded.size() >= (1u << BdaAbi::SrtGuardStageShift)) return;
+    const auto u32 = TypeU32(state);
+    state.srtGuardFunction = state.module.AllocateId();
+    state.module.AddName(state.srtGuardFunction, "record_srt_guard");
+    const auto type = state.module.Type(spv::OpTypeFunction, TypeVoid(state), u32);
+    state.module.AddFunction(spv::OpFunction, TypeVoid(state), state.srtGuardFunction, spv::FunctionControlDontInlineMask, type);
+    const auto flag = state.module.AllocateId();
+    state.module.AddFunction(spv::OpFunctionParameter, u32, flag);
+    EmitLabel(state, state.module.AllocateId());
+    const auto record = Binary(state, spv::OpIAdd, u32, ConstantU32(state, records), Binary(state, spv::OpIMul, u32, Binary(state, spv::OpISub, u32, flag, ConstantU32(state, 1u)), ConstantU32(state, 3u)));
+    const auto stage = ConstantU32(state, static_cast<std::uint32_t>(resources.stage) << BdaAbi::SrtGuardStageShift);
+    const auto word = BdaWord(state, state.faultBufferVariable, ConstantU32(state, BdaAbi::SrtGuardWord));
+    const auto scope = ConstantU32(state, spv::ScopeDevice);
+    const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
+    const auto value = Binary(state, spv::OpBitwiseOr, u32, record, stage);
+    state.module.AddFunction(spv::OpAtomicCompareExchange, u32, state.module.AllocateId(), word, scope, relaxed, relaxed, value, ConstantU32(state, 0u));
+    state.module.AddFunction(spv::OpReturn);
+    state.module.AddFunction(spv::OpFunctionEnd);
+}
+
 void RecordBdaFault(SpirvEmitterState& state, std::uint32_t address, std::uint32_t bytes, std::uint32_t instruction, BdaAbi::FaultReason reason) {
     if (state.bdaFaultFunction == 0 || !state.program.Info().usesDma) throw std::runtime_error("BDA fault function is missing");
     state.module.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.module.AllocateId(), state.bdaFaultFunction, ConstantU32(state, static_cast<std::uint32_t>(reason)), address, bytes, instruction);

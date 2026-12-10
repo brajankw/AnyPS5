@@ -375,6 +375,7 @@ void DefineBdaAnchorFunction(SpirvEmitterState& state) {
 
 void DefineGetBdaPointer(SpirvEmitterState& state) {
     if (state.faultBufferVariable != 0) DefineBdaFaultFunction(state);
+    if (state.faultBufferVariable != 0 && state.program.Resources().guardedSrtSlots.size() > 16u) DefineSrtGuardFunction(state);
     if (!state.program.Info().usesDma) return;
     if (state.program.Info().bdaWrites && state.faultBufferVariable != 0) {
         state.bdaStorePageFunction = DefineBdaStorePagePointer(state);

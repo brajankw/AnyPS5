@@ -1251,6 +1251,14 @@ void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegi
     }
 }
 
+struct NestedRegion {
+    explicit NestedRegion(SpirvEmitterState& state) : state(state) { ++state.nestedRegionDepth; }
+    ~NestedRegion() { --state.nestedRegionDepth; }
+    NestedRegion(const NestedRegion&) = delete;
+    NestedRegion& operator=(const NestedRegion&) = delete;
+    SpirvEmitterState& state;
+};
+
 void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrBlock* block) {
     auto& state = ctx.state;
     state.currentBlock = block;
@@ -1286,10 +1294,20 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     bool ldsRead = false;
     for (const IrValue* inst : block->Instructions()) {
         if (selected.deferred.contains(inst)) continue;
-        if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
+        if (!selected.outputs.empty() && inst == selected.outputs.front()) {
+            FlushPendingSrtGuards(state);
+            const NestedRegion nested(state);
+            EmitUniformSelectRegion(ctx, selected);
+        }
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
         if (const auto found = regions.find(inst); found != regions.end()) {
-            if (!EmitNanRegion(ctx, found->second)) for (const auto* value : found->second) EmitDirectInstruction(ctx, *value);
+            FlushPendingSrtGuards(state);
+            bool emitted = false;
+            {
+                const NestedRegion nested(state);
+                emitted = EmitNanRegion(ctx, found->second);
+            }
+            if (!emitted) for (const auto* value : found->second) EmitDirectInstruction(ctx, *value);
         }
         if (grouped.contains(inst)) { emittedNonPhi = true; continue; }
         if (inst->Opcode() == IrOpcode::Phi) {
@@ -1298,6 +1316,14 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             }
         } else {
             emittedNonPhi = true;
+        }
+        if (state.pendingSrtGuardFlag != 0u) {
+            const auto op = inst->Opcode();
+            const bool flushGuard = op != IrOpcode::ReadConst && (IrOpcodeHasSideEffects(op) || op == IrOpcode::Barrier || op == IrOpcode::ReadConstBuffer ||
+                BufferAccessOf(op) != BufferAccess::None || AddressOpcodeInfoOf(op).access != AddressAccess::None || ImageOpcodeInfoOf(op).access != ImageAccess::None ||
+                (state.waveLdsScope != 0 && SharedAccessOf(op) != SharedAccess::None) ||
+                op == IrOpcode::DescriptorFault || op == IrOpcode::SplitStateGuard || op == IrOpcode::WindowLaneGuard);
+            if (flushGuard) FlushPendingSrtGuards(state);
         }
         if (state.waveLdsScope != 0) {
             const auto access = SharedAccessOf(inst->Opcode());
@@ -1340,6 +1366,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         state.laneValueShared = false;
         if (WritesGuestState(inst->Opcode()) || inst->Opcode() == IrOpcode::Barrier) state.bindlessBlockProbes.clear();
     }
+    FlushPendingSrtGuards(state);
     EmitBindlessEntryProbes(ctx);
 }
 

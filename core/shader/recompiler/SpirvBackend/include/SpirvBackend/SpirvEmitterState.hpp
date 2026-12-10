@@ -179,6 +179,7 @@ struct SpirvEmitterState {
     std::map<std::vector<std::uint32_t>, std::vector<FaultCheckEntry>> faultChecks;
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
+    std::uint32_t nestedRegionDepth = 0;
     struct BufferLengthCacheEntry {
         std::array<const IrValue*, 4> descriptor{};
         std::uint32_t variable = 0;
@@ -202,12 +203,17 @@ struct SpirvEmitterState {
     std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
     std::uint32_t bdaFaultFunction = 0;
+    std::uint32_t srtGuardFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::uint32_t fmaScaleF32Function = 0;
     std::uint32_t reciprocalCorrectionFunction = 0;
     std::uint32_t nanRegionBudget = 0;
+    std::unordered_map<const IrBlock*, std::unordered_set<std::uint64_t>> checkedSrtGuards;
+    std::uint32_t pendingSrtGuardFlag = 0;
+    std::uint32_t pendingSrtGuardHalf = 0;
+    bool pendingSrtGuardShared = false;
     std::array<std::uint32_t, 3> reciprocalTables {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;

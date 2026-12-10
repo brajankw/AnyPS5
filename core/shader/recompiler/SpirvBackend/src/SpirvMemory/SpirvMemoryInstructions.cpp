@@ -1700,6 +1700,44 @@ std::uint32_t AtomicFloatCompareSwap(SpirvEmitterState& state, std::uint32_t old
     return AtomicFloatBits{state, false, flush}.compareSwap(old, comparator, desired);
 }
 
+void EmitSrtGuardCheck(SpirvEmitterState& state, std::uint32_t flag) {
+    const auto& resources = state.program.Resources();
+    const auto u32 = TypeU32(state);
+    const auto poisoned = Binary(state, spv::OpINotEqual, TypeBool(state), flag, ConstantU32(state, 0u));
+    const auto records = resources.srtGuardOffset + static_cast<std::uint32_t>(resources.guardedSrtSlots.size());
+    EmitIfCondition(state, poisoned, [&] {
+        if (state.srtGuardFunction != 0u) {
+            state.module.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.module.AllocateId(), state.srtGuardFunction, flag);
+            return;
+        }
+        const auto record = Binary(state, spv::OpIAdd, u32, ConstantU32(state, records), Binary(state, spv::OpIMul, u32, Binary(state, spv::OpISub, u32, flag, ConstantU32(state, 1u)), ConstantU32(state, 3u)));
+        const auto stage = ConstantU32(state, static_cast<std::uint32_t>(resources.stage) << BdaAbi::SrtGuardStageShift);
+        const auto word = BdaWord(state, state.faultBufferVariable, ConstantU32(state, BdaAbi::SrtGuardWord));
+        const auto scope = ConstantU32(state, spv::ScopeDevice);
+        const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
+        const auto value = Binary(state, spv::OpBitwiseOr, u32, record, stage);
+        if (state.bdaStopsInvocations && !state.bdaFaultMasksWrites) {
+            state.module.AddFunction(spv::OpAtomicStore, word, scope, relaxed, value);
+        } else {
+            state.module.AddFunction(spv::OpAtomicCompareExchange, u32, state.module.AllocateId(), word, scope, relaxed, relaxed, value, ConstantU32(state, 0u));
+        }
+    });
+    StopBdaInvocationIf(state, poisoned);
+}
+
+void FlushPendingSrtGuards(SpirvEmitterState& state) {
+    if (state.pendingSrtGuardFlag == 0u) return;
+    const auto flag = state.pendingSrtGuardFlag;
+    state.pendingSrtGuardFlag = 0u;
+    const auto savedHalf = state.laneHalf;
+    const bool savedShared = state.laneValueShared;
+    state.laneHalf = state.pendingSrtGuardHalf;
+    state.laneValueShared = state.pendingSrtGuardShared;
+    EmitSrtGuardCheck(state, flag);
+    state.laneHalf = savedHalf;
+    state.laneValueShared = savedShared;
+}
+
 std::uint32_t EmitReadConst(SpirvValueEmitContext& ctx, const IrValue& inst) {
     auto& state = ctx.state;
     if (state.flattenedSrtVariable == 0) {
@@ -1717,35 +1755,53 @@ std::uint32_t EmitReadConst(SpirvValueEmitContext& ctx, const IrValue& inst) {
             if (state.faultBufferVariable == 0) {
                 ctx.Fail(inst, "reads a guarded SRT slot without a fault buffer");
             }
-            const auto u32 = TypeU32(state);
-            const auto load = [&](std::uint32_t index) {
-                const auto pointer = state.module.AllocateId();
-                state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.flattenedSrtVariable, ConstantU32(state, 0u), index);
-                const auto value = state.module.AllocateId();
-                state.module.AddFunction(spv::OpLoad, u32, value, pointer);
-                return value;
-            };
-            const auto guard = static_cast<std::uint32_t>(found - guarded.begin());
-            const auto flag = load(ConstantU32(state, resources.srtGuardOffset + guard));
-            const auto poisoned = Binary(state, spv::OpINotEqual, TypeBool(state), flag, ConstantU32(state, 0u));
             const auto records = resources.srtGuardOffset + static_cast<std::uint32_t>(guarded.size());
             if (records + 3u * guarded.size() >= (1u << BdaAbi::SrtGuardStageShift)) {
                 ctx.Fail(inst, "has more guarded SRT records than the fault buffer's guard word can name");
             }
-            EmitIfCondition(state, poisoned, [&] {
-                const auto record = Binary(state, spv::OpIAdd, u32, ConstantU32(state, records), Binary(state, spv::OpIMul, u32, Binary(state, spv::OpISub, u32, flag, ConstantU32(state, 1u)), ConstantU32(state, 3u)));
-                const auto stage = ConstantU32(state, static_cast<std::uint32_t>(resources.stage) << BdaAbi::SrtGuardStageShift);
-                const auto word = BdaWord(state, state.faultBufferVariable, ConstantU32(state, BdaAbi::SrtGuardWord));
-                const auto scope = ConstantU32(state, spv::ScopeDevice);
-                const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
-                const auto value = Binary(state, spv::OpBitwiseOr, u32, record, stage);
-                if (state.bdaStopsInvocations && !state.bdaFaultMasksWrites) {
-                    state.module.AddFunction(spv::OpAtomicStore, word, scope, relaxed, value);
-                } else {
-                    state.module.AddFunction(spv::OpAtomicCompareExchange, u32, state.module.AllocateId(), word, scope, relaxed, relaxed, value, ConstantU32(state, 0u));
+            const auto guard = static_cast<std::uint32_t>(found - guarded.begin());
+            bool alreadyChecked = false;
+            const bool canDefer = state.faultCheckDedup && state.nestedRegionDepth == 0u && state.currentBlock != nullptr;
+            if (canDefer) {
+                const std::uint64_t sharedKey = (static_cast<std::uint64_t>(guard) << 2u) | 2u;
+                const std::uint64_t laneKey = (static_cast<std::uint64_t>(guard) << 2u) | state.laneHalf;
+                const IrBlock* block = state.currentBlock;
+                for (std::size_t depth = 0u; block != nullptr && depth <= state.faultDominators.size(); ++depth) {
+                    if (const auto foundSet = state.checkedSrtGuards.find(block); foundSet != state.checkedSrtGuards.end()) {
+                        if (foundSet->second.contains(sharedKey) || (!state.laneValueShared && foundSet->second.contains(laneKey))) {
+                            alreadyChecked = true;
+                            break;
+                        }
+                    }
+                    const auto dom = state.faultDominators.find(block);
+                    if (dom == state.faultDominators.end() || dom->second == block) break;
+                    block = dom->second;
                 }
-            });
-            StopBdaInvocationIf(state, poisoned);
+            }
+            if (!alreadyChecked) {
+                const auto u32 = TypeU32(state);
+                const auto flagPointer = state.module.AllocateId();
+                state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), flagPointer, state.flattenedSrtVariable, ConstantU32(state, 0u), ConstantU32(state, resources.srtGuardOffset + guard));
+                const auto flag = state.module.AllocateId();
+                state.module.AddFunction(spv::OpLoad, u32, flag, flagPointer);
+                if (canDefer) {
+                    const std::uint64_t key = (static_cast<std::uint64_t>(guard) << 2u) | (state.laneValueShared ? 2u : state.laneHalf);
+                    state.checkedSrtGuards[state.currentBlock].insert(key);
+                    if (state.pendingSrtGuardFlag != 0u && (state.pendingSrtGuardHalf != state.laneHalf || state.pendingSrtGuardShared != state.laneValueShared)) {
+                        FlushPendingSrtGuards(state);
+                    }
+                    if (state.pendingSrtGuardFlag == 0u) {
+                        state.pendingSrtGuardFlag = flag;
+                        state.pendingSrtGuardHalf = state.laneHalf;
+                        state.pendingSrtGuardShared = state.laneValueShared;
+                    } else {
+                        const auto already = Binary(state, spv::OpINotEqual, TypeBool(state), state.pendingSrtGuardFlag, ConstantU32(state, 0u));
+                        state.pendingSrtGuardFlag = Select(state, u32, already, state.pendingSrtGuardFlag, flag);
+                    }
+                } else {
+                    EmitSrtGuardCheck(state, flag);
+                }
+            }
         }
     }
     const auto pointer = state.module.AllocateId();

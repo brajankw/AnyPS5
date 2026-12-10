@@ -211,22 +211,18 @@ void EmitIfCondition(SpirvEmitterState& state, std::uint32_t condition, TFunctio
 
 template<typename TFunction>
 std::uint32_t EmitValueOrDefaultIfCondition(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t type, std::uint32_t defaultValue, TFunction&& function) {
+    const auto entryLabel = state.currentLabel;
     const auto thenLabel = state.module.AllocateId();
-    const auto thenExit = state.module.AllocateId();
-    const auto elseLabel = state.module.AllocateId();
     const auto mergeLabel = state.module.AllocateId();
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
-    state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, elseLabel);
+    state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, mergeLabel);
     EmitLabel(state, thenLabel);
     const auto thenValue = function();
-    state.module.AddFunction(spv::OpBranch, thenExit);
-    EmitLabel(state, thenExit);
-    state.module.AddFunction(spv::OpBranch, mergeLabel);
-    EmitLabel(state, elseLabel);
+    const auto thenEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
     const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenExit, defaultValue, elseLabel);
+    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenEnd, defaultValue, entryLabel);
     return value;
 }
 
@@ -235,30 +231,24 @@ std::uint32_t EmitValueOrZeroIfCondition(SpirvEmitterState& state, std::uint32_t
     return EmitValueOrDefaultIfCondition(state, condition, TypeU32(state), ConstantU32(state, 0u), std::forward<TFunction>(function));
 }
 
-// Same structure with both arms emitting code; each arm gets its own exit block so the phi stays
-// valid when an arm opens nested selections.
 template<typename TThen, typename TElse>
 std::uint32_t EmitValueIfElse(SpirvEmitterState& state, std::uint32_t condition, std::uint32_t type, TThen&& thenFunction, TElse&& elseFunction) {
     const auto thenLabel = state.module.AllocateId();
-    const auto thenExit = state.module.AllocateId();
     const auto elseLabel = state.module.AllocateId();
-    const auto elseExit = state.module.AllocateId();
     const auto mergeLabel = state.module.AllocateId();
     state.module.AddFunction(spv::OpSelectionMerge, mergeLabel, spv::SelectionControlMaskNone);
     state.module.AddFunction(spv::OpBranchConditional, condition, thenLabel, elseLabel);
     EmitLabel(state, thenLabel);
     const auto thenValue = thenFunction();
-    state.module.AddFunction(spv::OpBranch, thenExit);
-    EmitLabel(state, thenExit);
+    const auto thenEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, elseLabel);
     const auto elseValue = elseFunction();
-    state.module.AddFunction(spv::OpBranch, elseExit);
-    EmitLabel(state, elseExit);
+    const auto elseEnd = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, mergeLabel);
     EmitLabel(state, mergeLabel);
     const auto value = state.module.AllocateId();
-    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenExit, elseValue, elseExit);
+    state.module.AddFunction(spv::OpPhi, type, value, thenValue, thenEnd, elseValue, elseEnd);
     return value;
 }
 
