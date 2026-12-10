@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
@@ -20,6 +21,15 @@ static milliseconds Since(Clock::time_point start) {
 static bool WaitFor(const std::atomic<bool>& flag, milliseconds limit) {
     const auto start = Clock::now();
     while (!flag.load()) {
+        if (Since(start) >= limit) return false;
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+    return true;
+}
+
+static bool WaitUntilTrue(const std::function<bool()>& ready, milliseconds limit) {
+    const auto start = Clock::now();
+    while (!ready()) {
         if (Since(start) >= limit) return false;
         std::this_thread::sleep_for(milliseconds(5));
     }
@@ -96,46 +106,51 @@ static Outcome NestedStallsHoldUntilTheLastEnds() {
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
-static void WaitForHoldEntry(std::uint64_t previousEntries) {
-    const auto start = Clock::now();
-    while (GuestSleepHoldEntriesForTesting() == previousEntries) {
-        Require(Since(start) < milliseconds(5000));
-        std::this_thread::sleep_for(milliseconds(5));
-    }
-}
-
-static Outcome SleepEndsWithTheStallOpenAtItsDeadline() {
-    const auto entries = GuestSleepHoldEntriesForTesting();
+static Outcome LaterStallHoldsTheSleepUntilTheChainLimit() {
+    const auto heldBefore = HeldGuestSleepsForTesting();
     const auto first = KernelBeginHostStall_nid_no_patch();
     Sleeper sleeper(Usleep500);
-    WaitForHoldEntry(entries);
-    std::atomic<bool> laterOpen{false};
-    std::atomic<bool> endLater{false};
-    std::atomic<bool> releasedInTime{false};
-    std::thread owner([&] {
-        const auto later = KernelBeginHostStall_nid_no_patch();
-        laterOpen.store(true);
-        releasedInTime.store(WaitFor(endLater, milliseconds(10000)));
-        KernelEndHostStall_nid_no_patch(later);
-    });
-    Require(WaitFor(laterOpen, milliseconds(5000)));
-    std::this_thread::sleep_for(milliseconds(200));
-    const auto end = Clock::now();
+    std::this_thread::sleep_for(milliseconds(700));
+    const auto later = KernelBeginHostStall_nid_no_patch();
+    const auto handOver = Clock::now();
     KernelEndHostStall_nid_no_patch(first);
-    const bool woke = WaitFor(sleeper.done, milliseconds(2000));
-    endLater.store(true);
-    owner.join();
+    const bool woke = WaitFor(sleeper.done, milliseconds(7000));
+    KernelEndHostStall_nid_no_patch(later);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
-    return woke && releasedInTime.load() && sleeper.ended >= end ? Outcome::Held : Outcome::Released;
+    if (HeldGuestSleepsForTesting() == heldBefore || !sleeper.DeadlineBefore(handOver, milliseconds(500))) return Outcome::StartedLate;
+    return woke && sleeper.ended - sleeper.began >= milliseconds(4500) && sleeper.ended - sleeper.began < milliseconds(5500) ? Outcome::Held : Outcome::Released;
+}
+
+static Clock::time_point RunStallChain(Clock::time_point until, milliseconds length, milliseconds gap) {
+    Clock::time_point lastEnd{};
+    while (Clock::now() < until) {
+        const auto stall = KernelBeginHostStall_nid_no_patch();
+        std::this_thread::sleep_for(length);
+        lastEnd = Clock::now();
+        KernelEndHostStall_nid_no_patch(stall);
+        std::this_thread::sleep_for(gap);
+    }
+    return lastEnd;
+}
+
+static Outcome ChainOfShortStallsHoldsTheSleep() {
+    const auto heldBefore = HeldGuestSleepsForTesting();
+    Sleeper sleeper(Usleep500);
+    const auto end = RunStallChain(sleeper.began + milliseconds(2000), milliseconds(60), milliseconds(30));
+    Require(WaitFor(sleeper.done, milliseconds(5000)));
+    if (HeldGuestSleepsForTesting() == heldBefore) return Outcome::StartedLate;
+    return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
 static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
-    const auto entries = GuestSleepHoldEntriesForTesting();
+    const auto heldBefore = HeldGuestSleepsForTesting();
     const auto first = KernelBeginHostStall_nid_no_patch();
     Sleeper sleeper(Usleep500);
-    WaitForHoldEntry(entries);
+    std::this_thread::sleep_for(milliseconds(2000));
+    Clock::time_point opened{};
     std::thread owner([&] {
         const auto later = KernelBeginHostStall_nid_no_patch();
+        opened = Clock::now();
         KernelEndHostStall_nid_no_patch(later);
     });
     owner.join();
@@ -143,7 +158,62 @@ static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
     const auto end = Clock::now();
     KernelEndHostStall_nid_no_patch(first);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
+    if (HeldGuestSleepsForTesting() == heldBefore || !sleeper.DeadlineBefore(opened, milliseconds(500))) return Outcome::StartedLate;
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
+}
+
+static void* const CANCELED = reinterpret_cast<void*>(std::uintptr_t{1});
+static std::atomic<bool> cancelSleepStarted{false};
+
+static void* APS5_VABI HeldSleepWorker(void*) {
+    cancelSleepStarted.store(true);
+    const KernelTimespec request{0, 600000000};
+    nanosleep_nid_postfix(&request, nullptr);
+    return nullptr;
+}
+
+static void CancelEndsAHeldSleep() {
+    cancelSleepStarted.store(false);
+    const auto stall = KernelBeginHostStall_nid_no_patch();
+    std::atomic<bool> joined{false};
+    std::atomic<bool> stallEnded{false};
+    const auto endStall = [&] { if (!stallEnded.exchange(true)) KernelEndHostStall_nid_no_patch(stall); };
+    std::thread backstop([&] {
+        WaitFor(joined, milliseconds(10000));
+        endStall();
+    });
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, HeldSleepWorker, nullptr, "sleep_hold_cancel") == 0);
+    Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
+    const bool heldPastDeadline = WaitUntilTrue([] { return HoldingGuestSleepsForTesting() == 1; }, milliseconds(5000));
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == 0);
+    const auto took = Since(cancelled);
+    joined.store(true);
+    backstop.join();
+    endStall();
+    Require(heldPastDeadline && result == CANCELED && took < milliseconds(2000));
+}
+
+static void CancelEndsASleepTheChainHolds() {
+    cancelSleepStarted.store(false);
+    const auto first = KernelBeginHostStall_nid_no_patch();
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, HeldSleepWorker, nullptr, "sleep_chain_cancel") == 0);
+    Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
+    const bool heldPastDeadline = WaitUntilTrue([] { return HoldingGuestSleepsForTesting() == 1; }, milliseconds(5000));
+    const auto later = KernelBeginHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(first);
+    const bool chainHolds = WaitUntilTrue([] { return ChainHoldingGuestSleepsForTesting() == 1; }, milliseconds(2000));
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == 0);
+    const auto took = Since(cancelled);
+    KernelEndHostStall_nid_no_patch(later);
+    Require(heldPastDeadline && chainHolds && result == CANCELED && took < milliseconds(2000));
 }
 
 static void ShortSleepIsNotHeld() {
@@ -223,9 +293,12 @@ int main(int argc, char** argv) {
     Require(mode == "ordinary");
     RequireHeld([] { return LongSleepWaitsForTheStall(Usleep500, milliseconds(500)); });
     RequireHeld(NestedStallsHoldUntilTheLastEnds);
-    RequireHeld(SleepEndsWithTheStallOpenAtItsDeadline);
+    RequireHeld(LaterStallHoldsTheSleepUntilTheChainLimit);
     RequireHeld(SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds);
     RequireHeld([] { return LongSleepWaitsForTheStall(Nanosleep600, milliseconds(600)); });
+    RequireHeld(ChainOfShortStallsHoldsTheSleep);
+    CancelEndsAHeldSleep();
+    CancelEndsASleepTheChainHolds();
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();
     return 0;

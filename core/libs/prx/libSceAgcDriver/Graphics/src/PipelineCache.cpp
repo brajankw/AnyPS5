@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
@@ -21,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -35,6 +37,23 @@ namespace {
 
 constexpr std::uint32_t FileMagic = 0x50565041u;
 constexpr std::uint32_t FileFormat = 1;
+
+struct VulkanHeader {
+    std::uint32_t headerSize;
+    std::uint32_t headerVersion;
+    std::uint32_t vendorID;
+    std::uint32_t deviceID;
+    std::uint8_t uuid[VK_UUID_SIZE];
+};
+static_assert(sizeof(VulkanHeader) == 32);
+
+const char* payloadProblem(std::span<const std::byte> data, const VkPhysicalDeviceProperties& properties) {
+    VulkanHeader vulkan{};
+    if (data.size() < sizeof(vulkan)) return "no Vulkan header";
+    std::memcpy(&vulkan, data.data(), sizeof(vulkan));
+    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
+    return nullptr;
+}
 
 bool profiling() {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -281,14 +300,7 @@ PipelineCache::File PipelineCache::readFile(const std::filesystem::path& from, b
         file.invalidReason = "truncated";
         return file;
     }
-    struct VulkanHeader {
-        std::uint32_t headerSize;
-        std::uint32_t headerVersion;
-        std::uint32_t vendorID;
-        std::uint32_t deviceID;
-        std::uint8_t uuid[VK_UUID_SIZE];
-    } vulkan{};
-    static_assert(sizeof(VulkanHeader) == 32);
+    VulkanHeader vulkan{};
     if (file.header.dataBytes < sizeof(vulkan)) {
         file.invalidReason = "no Vulkan header";
         return file;
@@ -490,6 +502,34 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return Failed;
     }
+
+    auto lockPath = path;
+    lockPath += ".lock";
+    std::error_code lockError;
+#ifdef _WIN32
+    lockPath = ShaderRecompiler::NativeCachePath_nid_no_patch(lockPath, lockError);
+#endif
+    if (!lockError) std::filesystem::create_directories(lockPath.parent_path(), lockError);
+    if (lockError) {
+        std::fputs("[pipeline-cache] cannot prepare the cache lock directory; deferring save\n", stderr);
+        return Failed;
+    }
+    std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
+    if (waitForPipelines && fileLock->Busy()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (fileLock->Busy()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(SkippedSaveRetryMilliseconds)));
+            fileLock.emplace(lockPath, false);
+        }
+    }
+    if (!fileLock->Held()) {
+        if (!fileLock->Busy()) std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+        else if (waitForPipelines) std::fputs("[pipeline-cache] cache file is busy; skipping this save\n", stderr);
+        else skipped();
+        return fileLock->Busy() ? Busy : Failed;
+    }
     const auto onDisk = verifyUnchanged ? std::nullopt : readHeader();
     if (!verifyUnchanged && pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return Unchanged;
     const bool sameHeader = !verifyUnchanged && holdsFile && settledFile.has_value() && onDisk == settledFile;
@@ -609,6 +649,11 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         if (result != VK_SUCCESS && (verifyUnchanged || result != VK_INCOMPLETE)) return Failed;
     }
     destroyMerged.Reset();
+    if (const auto problem = payloadProblem(std::span<const std::byte>(contents + sizeof(FileHeader), size), properties); problem != nullptr) {
+        std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver returned %zu bytes that a later run would ignore (%s)\n", path.string().c_str(), size, problem);
+        if (!verifyUnchanged) settle(onDisk);
+        return Failed;
+    }
     if (size < floor) {
         std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
         if (verifyUnchanged) return Failed;

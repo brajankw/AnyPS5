@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
@@ -36,7 +37,6 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -54,7 +54,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1016, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1032, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -1113,7 +1113,7 @@ private:
             std::lock_guard lock(mutex);
             if (indexed) return true;
         }
-        FileLock fileLock(lockPath);
+        CacheFileLock fileLock(lockPath);
         {
             std::lock_guard lock(mutex);
             if (indexed) return true;
@@ -1313,7 +1313,7 @@ private:
         for (const auto& payload : missingPayloads) batchSize += recordBytes(payload.size());
         std::error_code error;
         std::filesystem::create_directories(path.parent_path(), error);
-        FileLock fileLock(lockPath);
+        CacheFileLock fileLock(lockPath);
         if (!fileLock.Held()) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::fprintf(stderr, "[pipeline-journal] cannot lock %s; pipelines are not recorded while it cannot be locked\n", lockPath.string().c_str());
@@ -1854,6 +1854,17 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
     Journal::Instance().RecordGraphics(recipe, shaders);
 }
 
+static std::filesystem::path NativeJournalPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::error_code error;
+    auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal path", path, error);
+    return native;
+#else
+    return path;
+#endif
+}
+
 namespace {
 
 struct JournalRecipeScan {
@@ -1934,22 +1945,15 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
 
 }
 
-std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
-    auto scan = readJournalRecipes(path, true);
+std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& requested) {
+    auto scan = readJournalRecipes(NativeJournalPath(requested), true);
     Require(scan.complete, "the pipeline journal scan was incomplete");
     return std::move(scan.pipelines);
 }
 
 std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path) {
     try {
-#ifdef _WIN32
-        std::error_code error;
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-        if (error) return std::nullopt;
-#else
-        const auto& native = path;
-#endif
-        auto scan = readJournalRecipes(native, false);
+        auto scan = readJournalRecipes(NativeJournalPath(path), false);
         if (!scan.complete) return std::nullopt;
         JournalPipelineRecipes recipes{scan.sourceVersion, scan.device, {}, std::move(scan.graphics)};
         recipes.keys.reserve(scan.pipelines.size());
@@ -1960,7 +1964,8 @@ std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::file
     }
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline) {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& requested, const JournalComputePipeline& pipeline) {
+    const auto path = NativeJournalPath(requested);
     Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary);
     Require(file.good(), "cannot open the pipeline journal");

@@ -37,7 +37,8 @@ extern "C" {
 #endif
 #ifdef APS5_SLEEP_HOLD_TESTING
     std::uint64_t HeldGuestSleepsForTesting();
-    std::uint64_t GuestSleepHoldEntriesForTesting();
+    std::uint64_t HoldingGuestSleepsForTesting();
+    std::uint64_t ChainHoldingGuestSleepsForTesting();
 #endif
 
     bool KernelGuestClockPauseEnabled_nid_no_patch();

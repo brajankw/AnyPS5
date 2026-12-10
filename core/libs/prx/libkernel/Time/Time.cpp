@@ -146,11 +146,21 @@ struct HostStall {
     std::mutex mutex;
     TimedWait::Condition ended;
     std::uint64_t next = 1;
-    std::map<std::uint64_t, std::uint64_t> open;
+    struct Open {
+        std::uint64_t guestStart = 0;
+        std::uint64_t hostStart = 0;
+    };
+    std::map<std::uint64_t, Open> open;
+    std::uint64_t lastChainEnd = 0;
     std::uint64_t held = 0;
-#ifdef APS5_SLEEP_HOLD_TESTING
-    std::uint64_t waitEntries = 0;
-#endif
+    std::uint64_t holding = 0;
+    std::uint64_t chaining = 0;
+};
+
+struct HoldingSleep {
+    std::uint64_t& count;
+    explicit HoldingSleep(std::uint64_t& value) : count(value) { ++count; }
+    ~HoldingSleep() { --count; }
 };
 
 HostStall& Stall() {
@@ -159,6 +169,9 @@ HostStall& Stall() {
 }
 
 constexpr std::uint64_t HELD_SLEEP_NANOS = 500000000ULL;
+constexpr std::uint64_t STALL_CHAIN_MIN_NANOS = 20000000ULL;
+constexpr std::uint64_t STALL_CHAIN_GAP_NANOS = 250000000ULL;
+constexpr std::uint64_t STALL_CHAIN_HOLD_NANOS = 4000000000ULL;
 
 bool HoldSleepsForHostStalls() {
     static const bool enabled = std::getenv("APS5_SLEEP_HOLD") != nullptr;
@@ -240,7 +253,7 @@ extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
         auto& stall = Stall();
         std::lock_guard lock(stall.mutex);
         const auto id = stall.next;
-        stall.open.emplace(id, PausedRawMonotonicNanos());
+        stall.open.emplace(id, HostStall::Open{PausedRawMonotonicNanos(), TimedWait::NowNanos()});
         ++stall.next;
         return id;
     } catch (const std::exception&) {
@@ -251,7 +264,11 @@ extern "C" std::uint64_t KernelBeginHostStall_nid_no_patch() {
 extern "C" void KernelEndHostStall_nid_no_patch(std::uint64_t id) {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
-    if (stall.open.erase(id) == 0) return;
+    const auto found = stall.open.find(id);
+    if (found == stall.open.end()) return;
+    const auto now = TimedWait::NowNanos();
+    if (now - found->second.hostStart >= STALL_CHAIN_MIN_NANOS) stall.lastChainEnd = now;
+    stall.open.erase(found);
     stall.ended.NotifyAll();
 }
 
@@ -446,21 +463,35 @@ std::uint64_t SleepDeadline(std::uint64_t start, std::uint64_t nanos) {
     return start + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - start);
 }
 
-void HoldForHostStall(std::uint64_t deadline, bool cancellable) {
+bool StallChainContinues(const HostStall& stall, std::uint64_t now) {
+    return !stall.open.empty() || (stall.lastChainEnd != 0 && now - stall.lastChainEnd < STALL_CHAIN_GAP_NANOS);
+}
+
+void HoldForHostStall(std::uint64_t deadline, std::uint64_t hostDeadline, bool cancellable) {
     auto& stall = Stall();
     std::unique_lock lock(stall.mutex);
     bool waited = false;
-    while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
-#ifdef APS5_SLEEP_HOLD_TESTING
-        if (!waited) ++stall.waitEntries;
-#endif
+    while (!stall.open.empty() && stall.open.begin()->second.guestStart <= deadline) {
         waited = true;
+        const HoldingSleep holding(stall.holding);
         if (!cancellable) {
             stall.ended.Wait(lock);
             continue;
         }
         if (ThreadCancel::Requested()) return;
         ThreadCancel::Wait(stall.ended, lock, std::nullopt);
+    }
+    const auto limit = SleepDeadline(hostDeadline, STALL_CHAIN_HOLD_NANOS);
+    for (auto now = TimedWait::NowNanos(); now < limit && StallChainContinues(stall, now); now = TimedWait::NowNanos()) {
+        waited = true;
+        const HoldingSleep chaining(stall.chaining);
+        const auto until = stall.open.empty() ? std::min(limit, stall.lastChainEnd + STALL_CHAIN_GAP_NANOS) : limit;
+        if (!cancellable) {
+            stall.ended.WaitUntil(lock, until);
+            continue;
+        }
+        if (ThreadCancel::Requested()) return;
+        ThreadCancel::Wait(stall.ended, lock, until);
     }
     if (waited) ++stall.held;
 }
@@ -471,10 +502,11 @@ void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sl
         SleepGuestNanos(nanos, cancelHostStall, sleep);
         return;
     }
+    const auto hostDeadline = SleepDeadline(TimedWait::NowNanos(), nanos);
     const auto deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
     SleepGuestUntil(deadline, cancelHostStall, sleep);
     const int savedErrno = errno;
-    HoldForHostStall(deadline, cancelHostStall);
+    HoldForHostStall(deadline, hostDeadline, cancelHostStall);
     errno = savedErrno;
 }
 
@@ -822,10 +854,16 @@ std::uint64_t HeldGuestSleepsForTesting() {
     return stall.held;
 }
 
-std::uint64_t GuestSleepHoldEntriesForTesting() {
+std::uint64_t HoldingGuestSleepsForTesting() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
-    return stall.waitEntries;
+    return stall.holding;
+}
+
+std::uint64_t ChainHoldingGuestSleepsForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.chaining;
 }
 #endif
 
@@ -998,11 +1036,10 @@ int APS5_VABI clock_gettime_nid_postfix(int clockId, KernelTimespec* tp) {
     } else if (ReadClock(clockId, &value) != 0) {
         return -1;
     }
-    if (tp == nullptr) {
+    if (tp == nullptr || !GuestCopyOut_nid_no_patch(tp, &value, sizeof(value))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
-    *tp = value;
     return 0;
 }
 
@@ -1039,6 +1076,7 @@ int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* output, KernelTimezone* zo
 int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
     if (res == nullptr) return 0;
     if (IsCpuClock(clockId)) clockId = GUEST_CLOCK_THREAD_CPUTIME_ID;
+    KernelTimespec value{};
     switch (clockId) {
         case 0:
         case 4:
@@ -1049,23 +1087,28 @@ int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
         case 10:
         case 11:
         case 12:
-            *res = {0, 81};
-            return 0;
+            value = {0, 81};
+            break;
         case 1:
         case 2:
-            *res = {0, 1000000};
-            return 0;
+            value = {0, 1000000};
+            break;
         case 13:
-            *res = {1, 0};
-            return 0;
+            value = {1, 0};
+            break;
         case GUEST_CLOCK_THREAD_CPUTIME_ID:
         case 21:
-            *res = {0, 1000};
-            return 0;
+            value = {0, 1000};
+            break;
         default:
             *__error_nid_postfix() = GUEST_EINVAL;
             return -1;
     }
+    if (!GuestCopyOut_nid_no_patch(res, &value, sizeof(value))) {
+        *__error_nid_postfix() = GUEST_EFAULT;
+        return -1;
+    }
+    return 0;
 }
 
 int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {

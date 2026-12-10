@@ -121,6 +121,7 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
     };
 
@@ -177,6 +178,7 @@ public:
         std::uint64_t earlyPrepared = 0;
         std::uint64_t earlyUsed = 0;
         std::uint64_t earlyDropped = 0;
+        std::uint64_t keptRecent = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -243,6 +245,7 @@ private:
         DeviceImageValue value;
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
+        std::uint64_t createdFrame = 0;
         bool retryProducer = false;
         std::optional<std::uint64_t> producerSerial;
         bool producerPending = false;
@@ -282,7 +285,7 @@ private:
     void holdBackings(const BindlessResolution& resolution);
     void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageKeys::MakeValue& makeValue, Recorder& recorder);
-    void evictIdle(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t targetBytes);
+    void evictIdle(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
     void retainRetiringEntry(const Entry& entry, Recorder& recorder);
     void retireEntry(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();

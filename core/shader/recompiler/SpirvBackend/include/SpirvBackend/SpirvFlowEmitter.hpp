@@ -10,6 +10,7 @@ namespace ShaderRecompiler {
 
 void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& functionState, const IrProgram& program);
 void PlanSpannedUniformBranches(SpirvEmitterState& state);
+bool EndedWavesMayStay(const IrProgram& program);
 
 }
 
