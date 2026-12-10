@@ -41,6 +41,11 @@ bool& Driver::resolvingAhead() {
     return resolving;
 }
 
+bool& Driver::prebuildingAhead() {
+    static thread_local bool prebuilding = false;
+    return prebuilding;
+}
+
 bool& Driver::gateOpened() {
     static thread_local bool opened = false;
     return opened;
@@ -173,12 +178,16 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
     for (const auto& label : deferredLabels().labels) NoteLabel(labels, label.address, std::span<const std::byte>(label.bytes).first(label.size));
     struct Resolving {
         std::size_t offset;
-        Resolving() : offset(currentPacketOffset()) { resolvingAhead() = true; }
+        explicit Resolving(bool prebuild) : offset(currentPacketOffset()) {
+            resolvingAhead() = true;
+            prebuildingAhead() = prebuild;
+        }
         ~Resolving() {
             resolvingAhead() = false;
+            prebuildingAhead() = false;
             currentPacketOffset() = offset;
         }
-    } resolving;
+    } resolving(prebuildOnly);
     constexpr std::size_t MaxPrebuildPacketsPerWalk = 4096u;
     constexpr std::size_t MaxPrebuildDispatchesPerWalk = 64u;
     const auto& commands = submission.commands;

@@ -213,7 +213,10 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
     auto& checking = CheckedIndirectPrograms();
     const auto known = checking.find(program);
     const bool check = known == checking.end() || known->second;
-    if (check && resolvingAhead()) return IndirectDispatchResult::DispatchPath;
+    if (resolvingAhead()) {
+        if (!check || prebuildingAhead()) dispatch(queue, unresolved, submission, arguments);
+        return IndirectDispatchResult::DispatchPath;
+    }
     std::array<std::uint32_t, 5> counts{};
     double readMs = 0;
     if (check) {
@@ -234,7 +237,6 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
     }
     const auto start = std::chrono::steady_clock::now();
     dispatch(queue, unresolved, submission, arguments);
-    if (resolvingAhead()) return IndirectDispatchResult::DispatchPath;
     const auto dispatchMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     const bool expensive = dispatchMs >= CheckedDispatchMs;
     checking[program] = expensive;

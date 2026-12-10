@@ -143,6 +143,16 @@ void DispatchSlot(std::vector<std::uint32_t>& words, Slot& slot, const void* cod
     WriteData(words, &slot.done, 1);
 }
 
+alignas(256) std::array<std::uint32_t, 4> IndirectGroups{1u, 1u, 1u, 0u};
+
+void DispatchSlotIndirect(std::vector<std::uint32_t>& words, Slot& slot, const void* code) {
+    Dispatch(words, code, {Low(slot.table.data()), High(slot.table.data()), Low(slot.outputDescriptor.data()), High(slot.outputDescriptor.data())}, false, 0x8041u);
+    words.resize(words.size() - 5u);
+    words.insert(words.end(), {0xc0021102u, 1u, Low(IndirectGroups.data()), High(IndirectGroups.data())});
+    words.insert(words.end(), {0xc0011600u, 0u, 0x8041u});
+    WriteData(words, &slot.done, 1);
+}
+
 void WaitDone(const Slot& slot, const char* what) {
     const auto start = std::chrono::steady_clock::now();
     while (slot.done == 0) {
@@ -238,7 +248,8 @@ int main(int argc, char** argv) {
         const bool reused = argc == 2 && std::string_view(argv[1]) == "reused-address";
         const bool prepared = argc == 2 && std::string_view(argv[1]) == "prepared";
         const bool condExec = argc == 2 && std::string_view(argv[1]) == "cond-exec";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec, "unknown prebuild fixture mode");
+        const bool indirect = argc == 2 && std::string_view(argv[1]) == "indirect";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || prepared || condExec || indirect, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -284,6 +295,8 @@ int main(int argc, char** argv) {
             DispatchSlot(guarded, Slots[1], NewReaderCode.data());
             words.insert(words.end(), {0xc0032200u, Low(&CondValue), High(&CondValue), 0u, static_cast<std::uint32_t>(guarded.size())});
             words.insert(words.end(), guarded.begin(), guarded.end());
+        } else if (indirect) {
+            DispatchSlotIndirect(words, Slots[1], NewReaderCode.data());
         } else {
             DispatchSlot(words, Slots[1], reused ? ReusedCode.data() : NewReaderCode.data(), registerList, prepared ? 0x0041u : 0x8041u);
         }
@@ -329,7 +342,7 @@ int main(int argc, char** argv) {
         const auto waiting = VulkanDevice::ComputePipelineCounts();
         Require(Slots[1].done == 0, "the dispatch behind the wait ran before the wait passed");
         if (prebuild) {
-            Require(waiting.created == before.created + 1, std::string(prepared ? "queue 0 did not build the pipeline of a new variant of a prepared program behind a wait while the worker waited: " : "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: ") + std::to_string(waiting.created - before.created) + " pipelines created");
+            Require(waiting.created == before.created + 1, std::string(prepared ? "queue 0 did not build the pipeline of a new variant of a prepared program behind a wait while the worker waited: " : indirect ? "queue 0 did not build the pipeline of an indirect dispatch of a program it had not dispatched before behind a wait while the worker waited: " : "queue 0 did not build the pipeline of the dispatch behind a wait while the worker waited: ") + std::to_string(waiting.created - before.created) + " pipelines created");
             Require(waiting.ahead > before.ahead, "the pipeline of the dispatch behind the wait was not built ahead");
         } else {
             Require(waiting.created == before.created, "queue 0 built " + std::to_string(waiting.created - before.created) + " pipelines before the wait passed with the prebuild turned off");
@@ -379,7 +392,7 @@ int main(int argc, char** argv) {
             Require(Slots[1].output[0] == 0x2222u && Slots[1].output[1] == 0x2222u && Slots[1].output[2] == 0x2222u, "the program written over the walked address stored " + std::to_string(Slots[1].output[0]) + ", " + std::to_string(Slots[1].output[1]) + " and " + std::to_string(Slots[1].output[2]));
             AgcDriverWaitIdle_nid_postfix();
         }
-        std::cout << "graphics queue pipeline prebuild test passed (" << (prepared ? "new variant of a prepared program, " : "") << "prebuild " << (prebuild ? "on" : "off") << ")\n";
+        std::cout << "graphics queue pipeline prebuild test passed (" << (prepared ? "new variant of a prepared program, " : "") << (indirect ? "indirect dispatch of a new program, " : "") << "prebuild " << (prebuild ? "on" : "off") << ")\n";
         AgcDriverWaitIdle_nid_postfix();
         if (eopFlip) Require(FlipLabel == 1u && FlipCalls.load(std::memory_order_acquire) == 1, "the EOP release or flip did not complete");
         if (output) AgcDriverUnregisterVideoOutput_nid_postfix(Handle, output);
