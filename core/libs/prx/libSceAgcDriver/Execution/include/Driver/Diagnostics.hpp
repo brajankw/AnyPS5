@@ -160,6 +160,9 @@ private:
 
 bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected = true);
 void NoteDispatchDropped(std::uint64_t address);
+enum class SkippedDispatch : std::size_t { PipelineBuilding, ShaderPreparing, Refused, ShaderSkipped, Count };
+void NoteSkippedDispatch(SkippedDispatch why);
+std::uint64_t SkippedDispatches(SkippedDispatch why);
 void NoteDispatchRecorded(std::uint64_t address);
 
 void ReportRefusedDraw(const RefusedDraw& refused);

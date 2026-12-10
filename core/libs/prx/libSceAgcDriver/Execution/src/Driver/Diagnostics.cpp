@@ -604,7 +604,22 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, b
     return done;
 }
 
+namespace {
+
+std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(SkippedDispatch::Count)> skippedDispatches{};
+
+}
+
+void NoteSkippedDispatch(SkippedDispatch why) {
+    skippedDispatches[static_cast<std::size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t SkippedDispatches(SkippedDispatch why) {
+    return skippedDispatches[static_cast<std::size_t>(why)].load(std::memory_order_relaxed);
+}
+
 void NoteDispatchDropped(std::uint64_t address) {
+    NoteSkippedDispatch(SkippedDispatch::ShaderPreparing);
     auto& dropped = droppedDispatches();
     std::lock_guard lock(dropped.mutex);
     if (dropped.dropped[address]++ == 0) std::fprintf(stderr, "[dispatch] dropping the dispatches of compute shader 0x%llx while its shader is prepared in the background (APS5_ASYNC_DRAW_COMPILE)\n", static_cast<unsigned long long>(address));
@@ -662,6 +677,7 @@ bool SkipRefusedDispatches() {
 }
 
 void ReportRefusedDispatch(std::uint64_t address, std::string_view reason) {
+    NoteSkippedDispatch(SkippedDispatch::Refused);
     auto& shaders = refusedShaders();
     {
         std::lock_guard lock(shaders.mutex);

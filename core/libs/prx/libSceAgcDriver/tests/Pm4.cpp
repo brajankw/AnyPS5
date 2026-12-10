@@ -384,6 +384,22 @@ void testComputeVariantLog() {
     check(ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Dispatch, static_cast<std::uint32_t>(ComputeVariantDispatchInput::Resource1), 0)) == "rsrc1" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Table, 2, 1)) == "image-table[2].keys" && ComputeVariantInputName(ComputeVariantInputId(ComputeVariantInputKind::Sampler, 4, 2)) == "sampler[4].dword2", "a variant input is misnamed");
 }
 
+void testSkippedDispatchCounts() {
+    using namespace AgcDriver::DriverDetail;
+    const auto count = [](SkippedDispatch why) { return SkippedDispatches(why); };
+    const auto building = count(SkippedDispatch::PipelineBuilding);
+    const auto preparing = count(SkippedDispatch::ShaderPreparing);
+    const auto refused = count(SkippedDispatch::Refused);
+    NoteSkippedDispatch(SkippedDispatch::PipelineBuilding);
+    NoteDispatchDropped(0x1000u);
+    NoteDispatchDropped(0x1000u);
+    ReportRefusedDispatch(0x2000u, "refused on purpose");
+    ReportRefusedDispatch(0x2000u, "refused on purpose");
+    check(count(SkippedDispatch::PipelineBuilding) == building + 1u, "a compute dispatch skipped while its pipeline built was not counted");
+    check(count(SkippedDispatch::ShaderPreparing) == preparing + 2u, "a compute dispatch dropped while its shader was prepared was not counted once per dispatch");
+    check(count(SkippedDispatch::Refused) == refused + 2u, "a refused compute dispatch was not counted once per dispatch");
+}
+
 void testComputeVariantReadFields() {
     using namespace AgcDriver::DriverDetail;
     ShaderRecompiler::ShaderInfo info;
@@ -3751,6 +3767,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "ahead-prebuild-mismatch") {
             testAheadPrebuildMismatches();
             std::puts("PM4 ahead prebuild mismatch test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {
+            testSkippedDispatchCounts();
+            std::puts("PM4 skipped dispatch count test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "compute-variant-log") {
