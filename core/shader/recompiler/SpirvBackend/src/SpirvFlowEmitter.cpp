@@ -190,13 +190,72 @@ std::uint32_t EmitWaveMaskBranchCondition(SpirvValueEmitContext& ctx, const Bloc
     return result;
 }
 
+std::uint32_t EmitSpannedUniformBool(SpirvEmitterState& state, std::uint32_t predicate) {
+    const auto ballot = state.module.AllocateId();
+    EmitSubgroupBallot(state, ballot, predicate);
+    const auto wave = EmitWaveBallot(state, ballot);
+    const auto low = state.module.AllocateId();
+    state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, wave, 0u);
+    return Binary(state, spv::OpINotEqual, TypeBool(state), EmitBinaryU32(state, spv::OpBitwiseAnd, low, ConstantU32(state, 1u)), ConstantU32(state, 0u));
+}
+
+bool SpannedConditionNeedsBroadcast(const IrValue* value, int depth = 0) {
+    if (value == nullptr || depth > 16) return true;
+    value = value->Resolve();
+    if (value->HasImmediate()) return false;
+    switch (value->Opcode()) {
+    case IrOpcode::Phi:
+    case IrOpcode::ReadConst:
+    case IrOpcode::ReadBufferU8:
+    case IrOpcode::ReadBufferU16:
+    case IrOpcode::ReadBufferU32:
+    case IrOpcode::ReadBufferU64:
+    case IrOpcode::ReadBufferU32x2:
+    case IrOpcode::ReadBufferU32x3:
+    case IrOpcode::ReadBufferU32x4:
+    case IrOpcode::ReadBufferFormatF32x4:
+    case IrOpcode::ReadBufferFormatU32x4:
+    case IrOpcode::ReadBufferFormatS32x4:
+    case IrOpcode::ReadGlobalU8:
+    case IrOpcode::ReadGlobalU16:
+    case IrOpcode::ReadGlobalU32:
+    case IrOpcode::ReadGlobalU64:
+    case IrOpcode::ReadGlobalU32x2:
+    case IrOpcode::ReadGlobalU32x3:
+    case IrOpcode::ReadGlobalU32x4:
+    case IrOpcode::ReadSharedU8:
+    case IrOpcode::ReadSharedU16:
+    case IrOpcode::ReadSharedU32:
+    case IrOpcode::ReadSharedU64:
+    case IrOpcode::ReadSharedU32x2:
+    case IrOpcode::ReadSharedU32x4:
+    case IrOpcode::ReadScratchU32:
+    case IrOpcode::LoadUserData:
+    case IrOpcode::ImageSample:
+    case IrOpcode::ImageLoad:
+    case IrOpcode::ImageGather:
+    case IrOpcode::ImageQuerySize:
+        return true;
+    default:
+        break;
+    }
+    for (std::size_t index = 0; index < value->ArgumentCount(); ++index) {
+        if (SpannedConditionNeedsBroadcast(value->Argument(index), depth + 1)) return true;
+    }
+    return false;
+}
+
 std::uint32_t EmitBranchCondition(SpirvValueEmitContext& ctx, const BlockInfo& info) {
     const auto condition = info.terminator.condition;
     if (ctx.otherHalf == nullptr && IsWaveMaskBranch(condition)) {
         return EmitWaveMaskBranchCondition(ctx, info);
     }
     if (ctx.otherHalf == nullptr || condition == BranchCondition::ScalarInstruction || condition == BranchCondition::GotoVariable || condition == BranchCondition::IndirectTarget) {
-        return ctx.Def(info.condition);
+        auto result = ctx.Def(info.condition);
+        if (ctx.state.spannedUniformScalarBranches && ctx.otherHalf == nullptr && !IsWaveMaskBranch(condition) && SpannedConditionNeedsBroadcast(info.condition)) {
+            result = EmitSpannedUniformBool(ctx.state, result);
+        }
+        return result;
     }
     auto& state = ctx.state;
     const auto own = ctx.Def(info.condition);
@@ -1075,6 +1134,7 @@ private:
 };
 
 bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>& region) {
+    if (ctx.state.nanRegionBudget == 0u) return false;
     std::unordered_set<const IrValue*> members(region.begin(), region.end());
     std::unordered_set<const IrValue*> uniqueSources;
     std::vector<const IrValue*> sources;
@@ -1167,13 +1227,21 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     const auto exactLabel = state.currentLabel;
     state.module.AddFunction(spv::OpBranch, merge);
     EmitLabel(state, merge);
+    const auto* blockInfo = BlockInfoFor(state.program, state.currentBlock);
     for (std::size_t index = 0; index < suffix.size(); ++index) {
         const auto* output = suffix[index];
+        const bool terminatorUse = blockInfo != nullptr && ((blockInfo->condition != nullptr && blockInfo->condition->Resolve() == output) || (blockInfo->indirectTarget != nullptr && blockInfo->indirectTarget->Resolve() == output));
+        const bool liveOut = terminatorUse || std::any_of(output->OperandUses().begin(), output->OperandUses().end(), [&](const IrUse& use) { return !members.contains(use.user); });
+        if (!liveOut) {
+            ctx.definitions.Erase(output);
+            continue;
+        }
         const auto result = state.module.AllocateId();
         state.module.AddFunction(spv::OpPhi, TypeId(state, output->Type()), result, ctx.Def(output), fastLabel, exactIds[index], exactLabel);
         ctx.definitions.Erase(output);
         ctx.definitions.Emplace(output, result);
     }
+    --state.nanRegionBudget;
     return true;
 }
 
@@ -1583,6 +1651,74 @@ void EmitWindowLaneGuard(SpirvValueEmitContext& ctx, const IrValue& inst, std::u
     const auto ownLane = Binary(state, spv::OpIEqual, boolean, EmitSubgroupLocalInvocationId(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, state.program.WaveSize() - 1u)));
     const auto overwritten = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpIEqual, boolean, index, slot), Binary(state, spv::OpINotEqual, boolean, value, current));
     EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, ownLane, overwritten), [&] { RecordBdaFaultWords(state, slot, lane, value, ConstantU32(state, 0u), BdaAbi::FaultReason::WindowLaneSpill); });
+}
+
+void DefineNanPropagateFunctions(SpirvEmitterState& state) {
+    constexpr std::size_t NanRegionInstructionBudget = 8192u;
+    constexpr std::uint32_t MaxNanRegions = 64u;
+    constexpr std::size_t OutlineNanPropagateThreshold = 16u;
+    std::size_t totalInstructions = 0u;
+    std::size_t nanPropagateCount = 0u;
+    std::array<bool, 4> needed{};
+    for (const IrBlock* block : state.program.BlockOrder()) {
+        totalInstructions += block->Instructions().size();
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->Opcode() != IrOpcode::NanPropagateF32) continue;
+            ++nanPropagateCount;
+            const auto flags = inst->Argument(1)->Resolve()->ImmediateU32();
+            const bool quiet = (flags & 1u) != 0u;
+            const auto count = flags >> 1u;
+            if (count == 2u) needed[quiet ? 1u : 0u] = true;
+            else if (count == 3u) needed[quiet ? 3u : 2u] = true;
+        }
+    }
+    state.nanRegionBudget = totalInstructions <= NanRegionInstructionBudget ? MaxNanRegions : 0u;
+    if (nanPropagateCount < OutlineNanPropagateThreshold) return;
+    const auto f32 = TypeF32(state);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto isNan = [&](std::uint32_t bits) {
+        return Binary(state, spv::OpUGreaterThan, boolean, Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x7fffffffu)), ConstantU32(state, 0x7f800000u));
+    };
+    const auto emitHelper = [&](std::size_t slot, std::uint32_t count, bool quiet, const char* name) {
+        const auto func = state.module.AllocateId();
+        state.nanPropagateF32Functions[slot] = func;
+        state.module.AddName(func, name);
+        const auto funcType = count == 2u
+            ? state.module.Type(spv::OpTypeFunction, f32, f32, f32, f32)
+            : state.module.Type(spv::OpTypeFunction, f32, f32, boolean, f32, f32, f32);
+        state.module.AddFunction(spv::OpFunction, f32, func, spv::FunctionControlDontInlineMask, funcType);
+        const auto result = state.module.AllocateId();
+        state.module.AddFunction(spv::OpFunctionParameter, f32, result);
+        std::uint32_t invalid = 0u;
+        if (count == 3u) {
+            invalid = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionParameter, boolean, invalid);
+        }
+        std::array<std::uint32_t, 3> sources{};
+        for (std::uint32_t index = 0u; index < count; ++index) {
+            sources[index] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpFunctionParameter, f32, sources[index]);
+        }
+        EmitLabel(state, state.module.AllocateId());
+        const auto bits = Unary(state, spv::OpBitcast, u32, result);
+        const auto resultNan = isNan(bits);
+        auto propagated = ConstantU32(state, 0xffc00000u);
+        for (auto index = count; index-- > 0u;) {
+            const auto sourceBits = Unary(state, spv::OpBitcast, u32, sources[index]);
+            auto selected = isNan(sourceBits);
+            if (count == 3u && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
+            propagated = Select(state, u32, selected, sourceBits, propagated);
+        }
+        if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
+        const auto out = Unary(state, spv::OpBitcast, f32, Select(state, u32, resultNan, propagated, bits));
+        state.module.AddFunction(spv::OpReturnValue, out);
+        state.module.AddFunction(spv::OpFunctionEnd);
+    };
+    if (needed[0]) emitHelper(0u, 2u, false, "nan_propagate_f32_2");
+    if (needed[1]) emitHelper(1u, 2u, true, "nan_propagate_f32_2q");
+    if (needed[2]) emitHelper(2u, 3u, false, "nan_propagate_f32_3");
+    if (needed[3]) emitHelper(3u, 3u, true, "nan_propagate_f32_3q");
 }
 
 std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t result, std::uint32_t, std::uint32_t invalid, std::uint32_t source0, std::uint32_t source1, std::uint32_t source2) {

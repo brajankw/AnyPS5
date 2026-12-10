@@ -146,13 +146,21 @@ bool propagatesNan(const IrValue& user, std::size_t operand) {
         case IrOpcode::FPAdd32:
         case IrOpcode::FPSub32:
         case IrOpcode::FPMul32:
+        case IrOpcode::FPFma32:
+        case IrOpcode::FPMad32:
         case IrOpcode::FPFract32:
         case IrOpcode::FPFloor32:
         case IrOpcode::FPCeil32:
         case IrOpcode::FPTrunc32:
         case IrOpcode::FPRoundEven32:
+        case IrOpcode::FPRecip32:
+        case IrOpcode::FPRecipIFlag32:
+        case IrOpcode::FPRecipSqrt32:
         case IrOpcode::FPSqrt:
+        case IrOpcode::FPSin:
+        case IrOpcode::FPCos:
         case IrOpcode::FPExp2:
+        case IrOpcode::FPLog2:
             return true;
         case IrOpcode::BitwiseAnd32:
             return otherOperandIs(user, operand, 0x7fffffffu);
@@ -170,8 +178,11 @@ bool keepsNanPayloadDifference(IrOpcode opcode) {
         case IrOpcode::NanPropagateF32:
         case IrOpcode::Identity: case IrOpcode::Phi: case IrOpcode::BitCastU32F32: case IrOpcode::BitCastF32U32:
         case IrOpcode::FPAbs32: case IrOpcode::FPNeg32: case IrOpcode::FPAdd32: case IrOpcode::FPSub32: case IrOpcode::FPMul32:
+        case IrOpcode::FPFma32: case IrOpcode::FPMad32:
+        case IrOpcode::FPMin32: case IrOpcode::FPMax32: case IrOpcode::FPMinTri32: case IrOpcode::FPMaxTri32: case IrOpcode::FPMedTri32:
         case IrOpcode::FPFract32: case IrOpcode::FPFloor32: case IrOpcode::FPCeil32: case IrOpcode::FPTrunc32: case IrOpcode::FPRoundEven32:
-        case IrOpcode::FPSqrt: case IrOpcode::FPExp2:
+        case IrOpcode::FPRecip32: case IrOpcode::FPRecipIFlag32: case IrOpcode::FPRecipSqrt32:
+        case IrOpcode::FPSqrt: case IrOpcode::FPSin: case IrOpcode::FPCos: case IrOpcode::FPExp2: case IrOpcode::FPLog2:
         case IrOpcode::CompositeConstructU32x2: case IrOpcode::CompositeConstructU32x3: case IrOpcode::CompositeConstructU32x4: case IrOpcode::CompositeConstructF32x2:
             return true;
         default:
@@ -569,6 +580,9 @@ private:
         if (opcode == IrOpcode::BitwiseXor32 || opcode == IrOpcode::BitwiseOr32) {
             const auto mask = anyImmediate(user);
             return {mask == 0x80000000u || mask == 0x00400000u ? Difference::NanPayload : Difference::Arbitrary, single};
+        }
+        if (opcode == IrOpcode::CompositeExtractU32x2 || opcode == IrOpcode::CompositeExtractU32x3 || opcode == IrOpcode::CompositeExtractU32x4) {
+            return {Difference::NanPayload, nullptr};
         }
         if (keepsNanPayloadDifference(opcode)) return {Difference::NanPayload, single};
         return {Difference::Arbitrary, single};

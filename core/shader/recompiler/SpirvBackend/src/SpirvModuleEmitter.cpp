@@ -2011,6 +2011,29 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineDot2F32F16Function(state);
     DefineIntegerFloat64Functions(state);
     DefineReciprocalCorrectionFunction(state);
+    {
+        std::size_t totalInstructions = 0u;
+        bool hasBarrierOrWave = false;
+        for (const IrBlock* block : program.BlockOrder()) {
+            totalInstructions += block->Instructions().size();
+            if (!state.spannedWave || hasBarrierOrWave) continue;
+            for (const IrValue* inst : block->Instructions()) {
+                const auto op = inst->Opcode();
+                if (op == IrOpcode::Barrier || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane || op == IrOpcode::WaveBallot || op == IrOpcode::WaveAny || op == IrOpcode::WaveAll || op == IrOpcode::SwizzleU32 || op == IrOpcode::DsBpermute || op == IrOpcode::DsPermute || op == IrOpcode::ReadSharedU32 || op == IrOpcode::WriteSharedU32) {
+                    hasBarrierOrWave = true;
+                    break;
+                }
+            }
+            if (!hasBarrierOrWave) {
+                const auto* info = BlockInfoFor(program, block);
+                if (info != nullptr && info->terminator.kind == TerminatorKind::ConditionalBranch && (info->terminator.condition == BranchCondition::ExecZero || info->terminator.condition == BranchCondition::ExecNonZero || info->terminator.condition == BranchCondition::VccZero || info->terminator.condition == BranchCondition::VccNonZero)) {
+                    hasBarrierOrWave = true;
+                }
+            }
+        }
+        state.nanRegionBudget = totalInstructions <= 8192u ? 64u : 0u;
+        state.spannedUniformScalarBranches = state.spannedWave && hasBarrierOrWave;
+    }
     for (const IrBlock* block : program.BlockOrder()) {
         const bool needsScratch = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* inst) {
             return inst->Opcode() == IrOpcode::SwizzleU32;

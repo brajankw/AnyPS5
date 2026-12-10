@@ -75,6 +75,7 @@ bool g_deviceAtomicWorkgroupMemoryBarriers = false;
 bool g_shaderFma = false;
 bool g_f16HostNans = false;
 bool g_spannedShuffleThroughMemory = false;
+bool g_spannedUnreachableStays = false;
 bool g_twoLaneSpanReadInline = false;
 bool g_shaderInt16 = false;
 bool g_code = false;
@@ -120,6 +121,10 @@ bool Replay(const std::filesystem::path& path) {
     if (g_deviceAtomicWorkgroupMemoryBarriers) request.request.target.deviceAtomicWorkgroupMemoryBarriers = true;
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
+    if (g_spannedUnreachableStays) {
+        request.request.target.spannedUnreachableStays = true;
+        request.request.target.spannedUnreachableVerify = true;
+    }
     if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
@@ -378,6 +383,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--spanned-shuffle-memory") {
             g_spannedShuffleThroughMemory = true;
+            continue;
+        }
+        if (arguments[i] == "--spanned-unreachable-stays") {
+            g_spannedUnreachableStays = true;
             continue;
         }
         if (arguments[i] == "--two-lane-span-read-inline") {
