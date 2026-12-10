@@ -53,8 +53,8 @@ INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", 
                    "MebibytesFromEnvironment"}
 LITERAL_DEFAULT_READERS = {"kibSetting", "EnvInt", "environmentCount", "MebibytesFromEnvironment"}
 IDENTIFIER_READERS = ("getenv", "IsEnvironmentSet", "MaskFromEnvironment", "kibSetting", "EnvInt", "configured",
-                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
-STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString"}
+                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment", "ReadVariable")
+STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString", "ReadVariable"}
 NULL_TEST = re.compile(r"[!=]=\s*(nullptr|NULL|0)\b|!\s*(?:std::)?_?w?getenv\s*\(")
 INTEGER_TEST = re.compile(r"\b(atoi|strtol|strtoul|strtoll|strtoull|stoi|stol|stoul|from_chars|atoi64|_wtoi|_wtol|_wtoi64)\s*\(")
 INTEGER = r"(?:0[xX][0-9A-Fa-f]+(?:'[0-9A-Fa-f]+)*|[0-9]+(?:'[0-9]+)*)"
@@ -383,7 +383,7 @@ class _NamedRead:
 def constant_forms(prefixes=PREFIXES):
     name = _name(prefixes)
     return (
-        re.compile(r'\b([A-Za-z_]\w*)\s*=\s*(?:u8|u|U|L)?"(?P<name>' + name + r')"\s*;'),
+        re.compile(r'\b([A-Za-z_]\w*)\s*(?:\[\s*\])?\s*=\s*(?:u8|u|U|L)?"(?P<name>' + name + r')"\s*;'),
         re.compile(r'(?<![\w:])(?:std::)?(' + "|".join(IDENTIFIER_READERS) + r')\s*\(\s*(?P<ident>[A-Za-z_]\w*)\s*(?=[,)])'),
     )
 
