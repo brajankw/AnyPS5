@@ -146,14 +146,6 @@ std::chrono::milliseconds AsyncComputeWait() {
     return wait;
 }
 
-bool PrebuildPreparedAhead() {
-    static const bool enabled = [] {
-        const char* text = std::getenv("APS5_GRAPHICS_QUEUE_PREBUILD_PREPARED");
-        return text != nullptr && text[0] != '\0' && std::strcmp(text, "0") != 0;
-    }();
-    return enabled;
-}
-
 namespace {
 
 std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(AheadPrebuild::Count)> aheadPrebuilds{};

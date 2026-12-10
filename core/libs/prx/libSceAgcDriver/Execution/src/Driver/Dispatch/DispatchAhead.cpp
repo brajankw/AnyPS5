@@ -153,7 +153,6 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
     static const bool prebuildGraphicsQueue = std::getenv("APS5_NO_GRAPHICS_QUEUE_PIPELINE_PREBUILD") == nullptr;
     const bool prebuildOnly = submission.queue == 0 && (!allQueues || pipelineDispatch());
     static const bool probing = std::getenv("APS5_PROBE_DISPATCH") != nullptr;
-    const bool walkPrepared = PrebuildPreparedAhead();
     if (!prebuildOnly && (!gateOpen || from < skippedEmptyIndirectEnd())) return;
     if (prebuildOnly && (!prebuildGraphicsQueue || probing || AsyncDrawCompile() || from < PrebuiltUntil())) return;
     if (prebuildOnly && !WalkingAhead()) {
@@ -312,7 +311,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                         const auto program = submission.shaders != nullptr ? ProgramSnapshot(*submission.shaders, address, {0}) : ReadRawShader(address);
                         if (program->type == 0) {
                             std::lock_guard lock(program->prepared->mutex);
-                            walk = !program->prepared->pending && (walkPrepared || program->prepared->entries.empty());
+                            walk = !program->prepared->pending;
                         }
                     } catch (const std::exception&) {
                         walk = false;
@@ -450,7 +449,6 @@ void Driver::reportGroupCapture(std::uint32_t queue) {
                                          static_cast<unsigned long long>(stats.failures), static_cast<unsigned long long>(stats.stale), static_cast<unsigned long long>(stats.labelOverlaps), static_cast<unsigned long long>(stats.writtenBefore), static_cast<unsigned long long>(stats.unknownWrites), static_cast<unsigned long long>(stats.deviceRejects), static_cast<unsigned long long>(stats.argumentMismatches));
     stats = GroupCaptureStats{};
     stats.reported = now;
-    if (!PrebuildPreparedAhead()) return;
     static std::atomic<std::int64_t> aheadReported{0};
     const auto tick = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
     auto last = aheadReported.load(std::memory_order_relaxed);
