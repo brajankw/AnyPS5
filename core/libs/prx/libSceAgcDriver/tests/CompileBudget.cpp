@@ -5,6 +5,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -824,10 +825,71 @@ void CheckHostHeadroom() {
 #endif
 }
 
+void CheckHelperSlotsServeAtUseFirst() {
+    using Need = AgcDriver::HelperSlots::Need;
+    AgcDriver::HelperSlots slots;
+    const auto one = [] { return 1u; };
+    std::vector<int> order;
+    std::mutex orderMutex;
+    std::atomic<bool> release{false};
+    std::optional<AgcDriver::HelperSlots::Slot> held;
+    held.emplace(slots.Take(Need::Replay, one));
+    const auto waiter = [&](Need need, int name) {
+        return std::thread([&, need, name] {
+            const auto slot = slots.Take(need, one);
+            {
+                std::lock_guard lock(orderMutex);
+                order.push_back(name);
+            }
+            while (!release.load()) std::this_thread::sleep_for(1ms);
+        });
+    };
+    std::vector<std::thread> threads;
+    struct Join {
+        std::vector<std::thread>& threads;
+        std::atomic<bool>& release;
+        std::optional<AgcDriver::HelperSlots::Slot>& held;
+        ~Join() {
+            release.store(true);
+            held.reset();
+            for (auto& thread : threads) {
+                if (thread.joinable()) thread.join();
+            }
+        }
+    } join{threads, release, held};
+    threads.push_back(waiter(Need::Replay, 2));
+    WaitUntil([&] { return slots.Waiting(Need::Replay) == 1; }, "the replay build did not wait for a helper slot");
+    threads.push_back(waiter(Need::Ahead, 1));
+    WaitUntil([&] { return slots.Waiting(Need::Ahead) == 1; }, "the build ahead did not wait for a helper slot");
+    threads.push_back(waiter(Need::AtUse, 0));
+    WaitUntil([&] { return slots.Waiting(Need::AtUse) == 1; }, "the build at use did not wait for a helper slot");
+    held.reset();
+    WaitUntil([&] {
+        std::lock_guard lock(orderMutex);
+        return order.size() == 1;
+    }, "no waiting build took the freed helper slot");
+    {
+        std::lock_guard lock(orderMutex);
+        Require(order.front() == 0, "a build ahead or a replay took a helper slot while a build at use waited for one");
+    }
+    release.store(true);
+    WaitUntil([&] {
+        std::lock_guard lock(orderMutex);
+        return order.size() == 3;
+    }, "the builds waiting behind the build at use did not take the slot in turn");
+    {
+        std::lock_guard lock(orderMutex);
+        Require(order[1] == 1, "a replay took a helper slot while a build ahead waited for one");
+    }
+    for (auto& thread : threads) thread.join();
+    Require(slots.Active() == 0, "a helper slot was not given back");
+}
+
 }
 
 int main() {
     try {
+        CheckHelperSlotsServeAtUseFirst();
         CheckLimitPolicy();
         CheckBuildCountPolicy();
         CheckReservePolicy();

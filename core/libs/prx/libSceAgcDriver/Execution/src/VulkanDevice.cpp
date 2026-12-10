@@ -1296,9 +1296,7 @@ struct VulkanDevice::State {
     std::filesystem::path computeCompileHelper;
     std::size_t computeCompileHelperMinWords = 262144u;
     std::uint32_t computeCompileHelperJobs = 2u;
-    std::mutex computeHelperMutex;
-    std::condition_variable computeHelperReady;
-    std::uint32_t computeHelperActive = 0u;
+    HelperSlots computeHelperSlots;
     std::atomic<std::uint64_t> computePipelinesCompiledByHelper{0};
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
@@ -8150,28 +8148,14 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                 captureStream.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
                 captureStream.close();
                 if (!captureStream) throw std::runtime_error("cannot write the capture " + capturePath.string());
-                struct HelperSlot {
-                    std::mutex& mutex;
-                    std::condition_variable& ready;
-                    std::uint32_t& active;
-                    HelperSlot(std::mutex& m, std::condition_variable& r, std::uint32_t& a, std::uint32_t configuredLimit, std::size_t spirvWords) : mutex(m), ready(r), active(a) {
-                        std::unique_lock lock(mutex);
-                        ready.wait(lock, [&] { return active < ComputeHelperSlotLimit(configuredLimit, spirvWords); });
-                        ++active;
-                    }
-                    ~HelperSlot() {
-                        {
-                            std::lock_guard lock(mutex);
-                            --active;
-                        }
-                        ready.notify_all();
-                    }
-                };
                 std::string helperError;
                 bool ran = false;
                 {
                     const CompileBudget::Idle budget;
-                    HelperSlot slot(state->computeHelperMutex, state->computeHelperReady, state->computeHelperActive, state->computeCompileHelperJobs, shader.spirv.size());
+                    const auto need = origin == ComputeBuildOrigin::AtUse ? HelperSlots::Need::AtUse : origin == ComputeBuildOrigin::Ahead ? HelperSlots::Need::Ahead : HelperSlots::Need::Replay;
+                    const auto configuredJobs = state->computeCompileHelperJobs;
+                    const auto words = shader.spirv.size();
+                    const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, words] { return ComputeHelperSlotLimit(configuredJobs, words); });
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
                         ran = RunComputeCompileHelper(state->computeCompileHelper, capturePath, cacheOutPath, helperError);
                         return VK_SUCCESS;

@@ -363,6 +363,65 @@ private:
     std::chrono::steady_clock::time_point refusalReported;
 };
 
+class HelperSlots {
+public:
+    enum class Need : std::size_t { AtUse, Ahead, Replay, Count };
+
+    class Slot {
+    public:
+        explicit Slot(HelperSlots& slots) : slots(&slots) {}
+        Slot(const Slot&) = delete;
+        Slot& operator=(const Slot&) = delete;
+        Slot(Slot&& other) noexcept : slots(std::exchange(other.slots, nullptr)) {}
+        Slot& operator=(Slot&&) = delete;
+        ~Slot() {
+            if (slots == nullptr) return;
+            {
+                std::lock_guard lock(slots->mutex);
+                --slots->active;
+            }
+            slots->ready.notify_all();
+        }
+
+    private:
+        HelperSlots* slots;
+    };
+
+    Slot Take(Need need, const std::function<std::uint32_t()>& limit) {
+        std::unique_lock lock(mutex);
+        const auto level = static_cast<std::size_t>(need);
+        ++waiting[level];
+        ready.wait(lock, [&] {
+            if (active >= limit()) return false;
+            for (std::size_t before = 0; before < level; ++before) {
+                if (waiting[before] != 0) return false;
+            }
+            return true;
+        });
+        --waiting[level];
+        ++active;
+        lock.unlock();
+        ready.notify_all();
+        return Slot(*this);
+    }
+
+    std::uint32_t Active() const {
+        std::lock_guard lock(mutex);
+        return active;
+    }
+
+    std::uint32_t Waiting(Need need) const {
+        std::lock_guard lock(mutex);
+        return waiting[static_cast<std::size_t>(need)];
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::condition_variable ready;
+    std::uint32_t active = 0;
+    std::uint32_t waiting[static_cast<std::size_t>(Need::Count)]{};
+};
+
 std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const std::string& leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> HostCompileHeadroom();
