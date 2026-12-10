@@ -2011,6 +2011,11 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineDot2F32F16Function(state);
     DefineIntegerFloat64Functions(state);
     DefineReciprocalCorrectionFunction(state);
+    {
+        std::size_t totalInstructions = 0u;
+        for (const IrBlock* block : program.BlockOrder()) totalInstructions += block->Instructions().size();
+        state.nanRegionBudget = totalInstructions <= 8192u ? 64u : 0u;
+    }
     for (const IrBlock* block : program.BlockOrder()) {
         const bool needsScratch = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* inst) {
             return inst->Opcode() == IrOpcode::SwizzleU32;
