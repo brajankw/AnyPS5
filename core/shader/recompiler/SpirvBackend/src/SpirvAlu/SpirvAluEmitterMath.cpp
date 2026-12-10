@@ -1571,6 +1571,7 @@ std::uint32_t EmitUGreaterThan64(SpirvEmitterState& state, std::uint32_t arg0, s
 }
 
 std::uint32_t EmitFPIsNan32(SpirvEmitterState& state, std::uint32_t arg0) {
+    if (state.nativeOrderedF32Compare) return Unary(state, spv::OpIsNan, TypeBool(state), arg0);
     return EmitNative<spv::OpFUnordNotEqual, IrType::U1>(state, arg0, arg0);
 }
 
@@ -1595,7 +1596,10 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
     const auto boolean = TypeBool(state);
     const auto bits = [&](std::uint32_t value) { return Unary(state, spv::OpBitcast, u32, value); };
     const auto value = [&](std::uint32_t valueBits) { return Unary(state, spv::OpBitcast, TypeF32(state), valueBits); };
-    const auto isNan = [&](std::uint32_t valueBits) { return EmitCompareU32Constant(state, spv::OpUGreaterThan, EmitAndConstant(state, valueBits, 0x7fffffffu), 0x7f800000u); };
+    const auto isNan = [&](std::uint32_t f32Val, std::uint32_t valueBits) {
+        if (state.nativeOrderedF32Compare) return Unary(state, spv::OpIsNan, boolean, f32Val);
+        return EmitCompareU32Constant(state, spv::OpUGreaterThan, EmitAndConstant(state, valueBits, 0x7fffffffu), 0x7f800000u);
+    };
     const auto numeric = [&](std::uint32_t lhs, std::uint32_t rhs, bool maxValue) {
         const auto either = Binary(state, spv::OpBitwiseOr, u32, lhs, rhs);
         const auto bothZero = EmitCompareU32Constant(state, spv::OpIEqual, EmitAndConstant(state, either, 0x7fffffffu), 0u);
@@ -1606,9 +1610,9 @@ std::uint32_t EmitFPMedTri32(SpirvEmitterState& state, std::uint32_t arg0, std::
     const auto a = bits(arg0);
     const auto b = bits(arg1);
     const auto c = bits(arg2);
-    const auto nanA = isNan(a);
-    const auto nanB = isNan(b);
-    const auto nanC = isNan(c);
+    const auto nanA = isNan(arg0, a);
+    const auto nanB = isNan(arg1, b);
+    const auto nanC = isNan(arg2, c);
     const auto minAb = Select(state, u32, nanB, a, numeric(a, b, false));
     const auto min3 = Select(state, u32, nanC, minAb, numeric(minAb, c, false));
     const auto median = numeric(minAb, numeric(numeric(a, b, true), c, false), true);
@@ -1830,6 +1834,7 @@ private:
 };
 
 std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, std::uint32_t fallback) {
+    if (ctx.state.program.Resources().stage == IrShaderStage::Compute) return fallback;
     NormalizedSampleValues values(ctx.state);
     const auto images = values.Images(source);
     if (!images || images->empty()) return fallback;
@@ -1845,8 +1850,14 @@ std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, 
 }
 
 std::uint32_t EmitSampleNanQuery(SpirvValueEmitContext& ctx, const IrValue& inst) {
-    const auto fallback = inst.Opcode() == IrOpcode::FPIsNan32 ? EmitFPIsNan32(ctx.state, ctx.Arg(inst, 0)) : EmitUGreaterThan32(ctx.state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
     const auto source = NanQuerySource(&inst);
+    if (ctx.state.nativeOrderedF32Compare && source != nullptr && inst.Opcode() == IrOpcode::UGreaterThan32) {
+        const IrValue* raw = source->Opcode() == IrOpcode::BitCastU32F32 ? source->Argument(0)->Resolve() : source;
+        const auto f32Value = raw->Type() == IrType::F32 ? ctx.Def(raw) : Unary(ctx.state, spv::OpBitcast, TypeF32(ctx.state), ctx.Def(raw));
+        const auto fallback = Unary(ctx.state, spv::OpIsNan, TypeBool(ctx.state), f32Value);
+        return SampleNanQuery(ctx, source, fallback);
+    }
+    const auto fallback = inst.Opcode() == IrOpcode::FPIsNan32 ? EmitFPIsNan32(ctx.state, ctx.Arg(inst, 0)) : EmitUGreaterThan32(ctx.state, ctx.Arg(inst, 0), ctx.Arg(inst, 1));
     return source != nullptr ? SampleNanQuery(ctx, source, fallback) : fallback;
 }
 
@@ -2361,6 +2372,7 @@ static std::uint32_t BothOrderedBits32(SpirvEmitterState& state, std::uint32_t a
 }
 
 std::uint32_t EmitFPOrdNotEqual32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
+    if (state.nativeOrderedF32Compare) return EmitNative<spv::OpFOrdNotEqual, IrType::U1>(state, arg0, arg1);
     return EmitNative<spv::OpLogicalAnd, IrType::U1>(state, EmitNative<spv::OpFUnordNotEqual, IrType::U1>(state, arg0, arg1), BothOrderedBits32(state, arg0, arg1));
 }
 
@@ -2369,6 +2381,7 @@ std::uint32_t EmitFPUnordNotEqual32(SpirvEmitterState& state, std::uint32_t arg0
 }
 
 std::uint32_t EmitFPOrdLessThan32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
+    if (state.nativeOrderedF32Compare) return EmitNative<spv::OpFOrdLessThan, IrType::U1>(state, arg0, arg1);
     return EmitNative<spv::OpLogicalAnd, IrType::U1>(state, EmitNative<spv::OpFOrdLessThan, IrType::U1>(state, arg0, arg1), BothOrderedBits32(state, arg0, arg1));
 }
 
@@ -2377,6 +2390,7 @@ std::uint32_t EmitFPUnordLessThan32(SpirvEmitterState& state, std::uint32_t arg0
 }
 
 std::uint32_t EmitFPOrdGreaterThan32(SpirvEmitterState& state, std::uint32_t arg0, std::uint32_t arg1) {
+    if (state.nativeOrderedF32Compare) return EmitNative<spv::OpFOrdGreaterThan, IrType::U1>(state, arg0, arg1);
     return EmitNative<spv::OpLogicalAnd, IrType::U1>(state, EmitNative<spv::OpFOrdGreaterThan, IrType::U1>(state, arg0, arg1), BothOrderedBits32(state, arg0, arg1));
 }
 

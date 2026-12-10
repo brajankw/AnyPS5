@@ -159,6 +159,7 @@ struct SpirvEmitterState {
     bool deviceAtomicWorkgroupMemoryBarriers = false;
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
+    bool nativeOrderedF32Compare = false;
     std::unordered_set<const IrValue*> sharedLaneValues;
     std::uint32_t laneHalf = 0;
     bool laneValueShared = false;
@@ -183,10 +184,12 @@ struct SpirvEmitterState {
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
     struct BufferLengthCacheEntry {
-        std::array<const IrValue*, 4> descriptor{};
         std::uint32_t variable = 0;
         std::uint32_t element = 0;
+        const IrBlock* block = nullptr;
         std::uint32_t label = 0;
+        bool topLevel = false;
+        bool inHelper = false;
         std::uint32_t length = 0;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
@@ -208,11 +211,19 @@ struct SpirvEmitterState {
     std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
     std::uint32_t bdaFaultFunction = 0;
+    std::uint32_t srtGuardFunction = 0;
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::uint32_t fmaScaleF32Function = 0;
     std::uint32_t reciprocalCorrectionFunction = 0;
+    std::uint32_t nanRegionBudget = 0;
+    bool spannedUniformScalarBranches = false;
+    std::unordered_set<std::uint32_t> spannedBroadcastBlocks;
+    std::unordered_map<const IrBlock*, std::unordered_set<std::uint64_t>> checkedSrtGuards;
+    std::uint32_t pendingSrtGuardFlag = 0;
+    std::uint32_t pendingSrtGuardHalf = 0;
+    bool pendingSrtGuardShared = false;
     std::array<std::uint32_t, 3> reciprocalTables {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
@@ -422,6 +433,9 @@ struct RuntimeBufferFields {
     std::uint32_t modeBelowTwo = 0;
     std::uint32_t modeTwo = 0;
     std::uint32_t formatPresent = 0;
+    std::uint32_t scalarStride = 0;
+    std::uint32_t scalarLimit = 0;
+    std::uint32_t scalarWhole = 0;
 };
 
 struct SpirvValueEmitContext {

@@ -27,17 +27,27 @@ namespace ShaderRecompiler
             return value;
         }
 
+        std::uint32_t SpannedWaveCount(const SpirvEmitterState& state) {
+            return std::max<std::uint32_t>(1u, MeshWindowInvocations(state) / 64u);
+        }
+
+        std::uint32_t SpannedWaveSlotIndex(SpirvEmitterState& state, std::uint32_t index, std::uint32_t shift) {
+            if (SpannedWaveCount(state) <= 1u) return index;
+            const auto wave = EmitBinaryU32(state, spv::OpShiftRightLogical, EmitLocalInvocationIndex(state), ConstantU32(state, 6u));
+            return EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, wave, ConstantU32(state, shift)), index);
+        }
+
         std::uint32_t SpannedLane(SpirvEmitterState& state) {
             return EmitBinaryU32(state, spv::OpBitwiseAnd, EmitLocalInvocationIndex(state), ConstantU32(state, 63u));
         }
 
         std::uint32_t SpannedSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedExchangeVariable == 0u) {
-                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u), spv::StorageClassWorkgroup);
+                state.spannedExchangeVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 64u * SpannedWaveCount(state)), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedExchangeVariable, "wave_exchange");
             }
             const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, index);
+            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedExchangeVariable, SpannedWaveSlotIndex(state, index, 6u));
             return pointer;
         }
 
@@ -53,11 +63,11 @@ namespace ShaderRecompiler
 
         std::uint32_t SpannedBallotSlot(SpirvEmitterState& state, std::uint32_t index) {
             if (state.spannedBallotVariable == 0u) {
-                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4u), spv::StorageClassWorkgroup);
+                state.spannedBallotVariable = state.module.DefineGlobalVariable(TypeU32ArrayPointer(state, spv::StorageClassWorkgroup, 4u * SpannedWaveCount(state)), spv::StorageClassWorkgroup);
                 state.module.AddName(state.spannedBallotVariable, "wave_ballot");
             }
             const auto pointer = state.module.AllocateId();
-            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedBallotVariable, index);
+            state.module.AddFunction(spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer, state.spannedBallotVariable, SpannedWaveSlotIndex(state, index, 2u));
             return pointer;
         }
 
