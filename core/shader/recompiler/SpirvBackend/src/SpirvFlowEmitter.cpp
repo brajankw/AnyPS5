@@ -1292,14 +1292,6 @@ void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegi
     }
 }
 
-struct NestedRegion {
-    explicit NestedRegion(SpirvEmitterState& state) : state(state) { ++state.nestedRegionDepth; }
-    ~NestedRegion() { --state.nestedRegionDepth; }
-    NestedRegion(const NestedRegion&) = delete;
-    NestedRegion& operator=(const NestedRegion&) = delete;
-    SpirvEmitterState& state;
-};
-
 void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrBlock* block) {
     auto& state = ctx.state;
     state.currentBlock = block;
@@ -1482,7 +1474,7 @@ void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& fu
         if (block == nullptr) {
             context.Fail("structured control flow contains a null block");
         }
-        state.bufferLengths.clear();
+        std::erase_if(state.bufferLengths, [](const auto& entry) { return !entry.topLevel; });
         const BlockInfo* info = BlockInfoFor(program, block);
         if (info == nullptr) {
             context.Fail("structured control flow block has no terminator metadata");

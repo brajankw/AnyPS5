@@ -237,17 +237,18 @@ MemoryResourceAccess directAccess(SpirvValueEmitContext& context, const IrValue&
     access.byteOffset = state.memoryByteOffsets.at(element);
     access.memoryAccess = memory.coherent ? spv::MemoryAccessVolatileMask : 0u;
     {
-        const auto* descriptor = instruction.Argument(0u)->Resolve();
-        std::array<const IrValue*, 4> key{};
-        for (std::size_t index = 0; index < key.size(); ++index) key[index] = descriptor->Argument(index)->Resolve();
+        const bool inHelper = state.module.InHelperFunction();
+        const bool topLevel = !inHelper && state.nestedRegionDepth == 0u && state.currentBlock != nullptr;
         const auto found = std::find_if(state.bufferLengths.begin(), state.bufferLengths.end(), [&](const auto& entry) {
-            return entry.descriptor == key && entry.variable == variable && entry.element == element && entry.label == state.currentLabel;
+            if (entry.variable != variable || entry.element != element || entry.inHelper != inHelper) return false;
+            if (entry.label == state.currentLabel) return true;
+            return !inHelper && entry.topLevel && state.currentBlock != nullptr && faultBlockDominates(state, entry.block, state.currentBlock);
         });
         if (found != state.bufferLengths.end()) access.length = found->length;
         else {
             access.length = state.module.AllocateId();
             state.module.AddFunction(spv::OpArrayLength, TypeU32(state), access.length, access.objectPointer, 0u);
-            state.bufferLengths.push_back({key, variable, element, state.currentLabel, access.length});
+            state.bufferLengths.push_back({variable, element, state.currentBlock, state.currentLabel, topLevel, inHelper, access.length});
         }
     }
     return access;
@@ -1068,6 +1069,8 @@ std::optional<CoherentPair> coherentPair(SpirvValueEmitContext& context, const I
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
     state.faultChecks.clear();
     state.faultDominators.clear();
+    state.bufferLengths.clear();
+    state.scalarLimits.clear();
     state.checkedSrtGuards.clear();
     state.pendingSrtGuardFlag = 0u;
     state.pendingSrtGuardHalf = 0u;
@@ -1205,15 +1208,24 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
     state.module.EmitCapability(spv::CapabilityInt64);
     const auto resource = descriptor(context, instruction, 0u);
     const auto u64 = TypeScalarU64(state);
-    const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+    const auto u32 = TypeU32(state);
+    const auto* handle = instruction.Argument(0)->Resolve();
+    const auto& memory = context.Memory(instruction);
+    const std::array<std::uint32_t, 6> limitKey{memory.resource, memory.gpuDescriptor ? 1u : 0u, context.Arg(*handle, 0u), context.Arg(*handle, 1u), context.Arg(*handle, 2u), context.Arg(*handle, 3u)};
+    const bool inMain = !state.module.InHelperFunction() && state.currentBlock != nullptr;
+    const auto cached = std::ranges::find_if(state.scalarLimits, [&](const auto& entry) { return inMain && entry.key == limitKey && faultBlockDominates(state, entry.block, state.currentBlock); });
+    std::uint32_t limit = 0u;
+    if (cached != state.scalarLimits.end()) limit = cached->limit;
+    else {
+        const auto size = Select(state, u64, equal(state, resource.stride, ConstantU32(state, 0u)), Unary(state, spv::OpUConvert, u64, resource.records), Binary(state, spv::OpIMul, u64, Unary(state, spv::OpUConvert, u64, resource.stride), Unary(state, spv::OpUConvert, u64, resource.records)));
+        const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
+        const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
+        limit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
+        if (inMain && state.nestedRegionDepth == 0u) state.scalarLimits.push_back({limitKey, state.currentBlock, limit});
+    }
     const auto address = EmitAddU32(state, context.Arg(instruction, 1u), ConstantU32(state, context.Memory(instruction).offset));
     const auto noCarry = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address, context.Arg(instruction, 1u));
     const auto byte = EmitAndConstant(state, address, ~3u);
-    const auto offset = Unary(state, spv::OpUConvert, u64, byte);
-    const auto u32 = TypeU32(state);
-    const auto large = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), size, BdaConstant(state, std::uint64_t{1u} << 32u));
-    const auto boundedSize = Select(state, u64, large, BdaConstant(state, std::uint64_t{1u} << 32u), size);
-    const auto limit = Unary(state, spv::OpUConvert, u32, Binary(state, spv::OpShiftRightLogical, u64, boundedSize, BdaConstant(state, 2u)));
     const auto word = Binary(state, spv::OpShiftRightLogical, u32, byte, ConstantU32(state, 2u));
     const auto inBounds = both(state, noCarry, both(state, resource.valid, Binary(state, spv::OpULessThan, TypeBool(state), word, limit)));
     if (!context.Memory(instruction).gpuDescriptor) {
@@ -1223,6 +1235,7 @@ std::uint32_t EmitRuntimeScalarBufferLoad(SpirvValueEmitContext& context, const 
         const auto whole = both(state, equal(state, misalignment, ConstantU32(state, 0u)), equal(state, tail, ConstantU32(state, 0u)));
         return readBuffer(context, instruction, byte, 32u, inBounds, Select(state, TypeBool(state), whole, noCarry, inBounds));
     }
+    const auto offset = Unary(state, spv::OpUConvert, u64, byte);
     return EmitValueOrZeroIfCondition(state, inBounds, [&] { return readBuffer(context, instruction, AddBdaAddress(context, instruction, resource.base, offset, false), 32u); });
 }
 

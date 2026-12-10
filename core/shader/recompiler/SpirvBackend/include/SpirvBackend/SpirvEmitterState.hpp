@@ -182,13 +182,21 @@ struct SpirvEmitterState {
     bool faultCheckDedup = false;
     std::uint32_t nestedRegionDepth = 0;
     struct BufferLengthCacheEntry {
-        std::array<const IrValue*, 4> descriptor{};
         std::uint32_t variable = 0;
         std::uint32_t element = 0;
+        const IrBlock* block = nullptr;
         std::uint32_t label = 0;
+        bool topLevel = false;
+        bool inHelper = false;
         std::uint32_t length = 0;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
+    struct ScalarLimitCacheEntry {
+        std::array<std::uint32_t, 6> key{};
+        const IrBlock* block = nullptr;
+        std::uint32_t limit = 0;
+    };
+    std::vector<ScalarLimitCacheEntry> scalarLimits;
     std::uint32_t bufferFormatTable = 0;
     std::uint32_t bdaPagetableVariable = 0;
     std::uint32_t faultBufferVariable = 0;
