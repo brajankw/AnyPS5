@@ -195,6 +195,7 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
             }
             if (empty) {
                 resolved.erase(offset);
+                NoteAheadPrebuildSkipped(offset);
                 if (resolved.empty() && offset + packet.size() >= skippedEmptyIndirectEnd()) gateOpened() = true;
             }
         }
@@ -233,6 +234,7 @@ Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::
             checking[program] = true;
             auto& parked = resolvedAhead();
             parked.erase(currentPacketOffset());
+            NoteAheadPrebuildSkipped(currentPacketOffset());
             pendingDispatchPhases().outcome = DispatchOutcome::Skipped;
             if (parked.empty()) gateOpened() = true;
             NoteEmptyIndirectCheck(program, counts, readMs, -1, false);

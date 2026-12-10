@@ -328,6 +328,32 @@ void testAheadPrebuildMismatches() {
     check(unreached() == unreachedStart + 3u, "requests forgotten before their dispatch were not counted as unreached");
     ForgetAheadPrebuildRequests();
     check(unreached() == unreachedStart + 3u && used() == usedStart + 2u, "forgetting no requests changed the counts");
+    const auto skipped = [] { return AheadPrebuilds(AheadPrebuild::SkippedEmpty); };
+    const auto late = [] { return AheadPrebuilds(AheadPrebuild::Late); };
+    const auto skippedStart = skipped();
+    const auto lateStart = late();
+    NoteAheadPrebuildRequest(44u, 0x1000u, first);
+    NoteAheadPrebuildSkipped(44u);
+    NoteAheadPrebuildUse(44u, 0x1000u, first.get());
+    check(skipped() == skippedStart + 1u && used() == usedStart + 2u, "a request whose dispatch was skipped as empty was not counted as skipped, or was compared after the skip");
+    NoteAheadPrebuildSkipped(48u);
+    check(skipped() == skippedStart + 1u, "a skipped dispatch without a request ahead was counted");
+    auto pending = std::make_shared<AheadPrebuildSlot>();
+    NoteAheadPrebuildRequest(52u, 0x1000u, pending);
+    NoteAheadPrebuildUse(52u, 0x1000u, first.get());
+    check(late() == lateStart + 1u && used() == usedStart + 2u, "a dispatch that ran before the module requested ahead was made was not counted as late");
+    auto unrequested = std::make_shared<AheadPrebuildSlot>();
+    unrequested->Settle(first, false);
+    NoteAheadPrebuildRequest(56u, 0x1000u, unrequested);
+    NoteAheadPrebuildUse(56u, 0x1000u, result(2u).get());
+    NoteAheadPrebuildRequest(60u, 0x1000u, unrequested);
+    ForgetAheadPrebuildRequests();
+    check(mismatched() == start + 3u && unreached() == unreachedStart + 3u, "a walk result that requested no build was counted");
+    auto settledLater = std::make_shared<AheadPrebuildSlot>();
+    NoteAheadPrebuildRequest(64u, 0x1000u, settledLater);
+    settledLater->Settle(first, true);
+    NoteAheadPrebuildUse(64u, 0x1000u, result(1u).get());
+    check(used() == usedStart + 3u, "a module made after the request was recorded was not compared with its dispatch");
 }
 
 void testComputeVariantLog() {

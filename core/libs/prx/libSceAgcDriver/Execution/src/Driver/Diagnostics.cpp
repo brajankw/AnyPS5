@@ -171,7 +171,7 @@ namespace {
 
 struct AheadPrebuildRequest {
     std::uint64_t address = 0;
-    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+    std::shared_ptr<AheadPrebuildSlot> slot;
 };
 
 std::map<std::size_t, AheadPrebuildRequest>& AheadPrebuildRequests() {
@@ -179,10 +179,36 @@ std::map<std::size_t, AheadPrebuildRequest>& AheadPrebuildRequests() {
     return ShaderRecompiler::ThreadOwned(requests);
 }
 
+bool Counted(const AheadPrebuildSlot& slot) {
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+    bool requested = false;
+    return !slot.Settled(result, requested) || requested;
+}
+
+}
+
+void AheadPrebuildSlot::Settle(std::shared_ptr<const ShaderRecompiler::RecompileResult> built, bool request) {
+    std::lock_guard lock(mutex);
+    result = std::move(built);
+    requested = request;
+    settled = true;
+}
+
+bool AheadPrebuildSlot::Settled(std::shared_ptr<const ShaderRecompiler::RecompileResult>& built, bool& request) const {
+    std::lock_guard lock(mutex);
+    built = result;
+    request = requested;
+    return settled;
+}
+
+void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<AheadPrebuildSlot> slot) {
+    AheadPrebuildRequests()[packetOffset] = {address, std::move(slot)};
 }
 
 void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<const ShaderRecompiler::RecompileResult> result) {
-    AheadPrebuildRequests()[packetOffset] = {address, std::move(result)};
+    auto slot = std::make_shared<AheadPrebuildSlot>();
+    slot->Settle(std::move(result), true);
+    NoteAheadPrebuildRequest(packetOffset, address, std::move(slot));
 }
 
 void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const ShaderRecompiler::RecompileResult* result) {
@@ -191,18 +217,35 @@ void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const
     if (found == requests.end()) return;
     const auto request = std::move(found->second);
     requests.erase(found);
-    if (result == nullptr) {
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> built;
+    bool requested = false;
+    if (!request.slot->Settled(built, requested)) {
+        NoteAheadPrebuild(AheadPrebuild::Late);
+        return;
+    }
+    if (!requested) return;
+    if (result == nullptr || built == nullptr) {
         NoteAheadPrebuild(AheadPrebuild::Unreached);
         return;
     }
-    if (request.address != address || (request.result.get() != result && !(Graphics::DescribedPipelineIdentity(*request.result) == Graphics::DescribedPipelineIdentity(*result)))) NoteAheadPrebuild(AheadPrebuild::Mismatched);
+    if (request.address != address || (built.get() != result && !(Graphics::DescribedPipelineIdentity(*built) == Graphics::DescribedPipelineIdentity(*result)))) NoteAheadPrebuild(AheadPrebuild::Mismatched);
     else NoteAheadPrebuild(AheadPrebuild::Used);
+}
+
+void NoteAheadPrebuildSkipped(std::size_t packetOffset) {
+    auto& requests = AheadPrebuildRequests();
+    const auto found = requests.find(packetOffset);
+    if (found == requests.end()) return;
+    const bool counted = Counted(*found->second.slot);
+    requests.erase(found);
+    if (counted) NoteAheadPrebuild(AheadPrebuild::SkippedEmpty);
 }
 
 void ForgetAheadPrebuildRequests() {
     auto& requests = AheadPrebuildRequests();
     if (requests.empty()) return;
-    aheadPrebuilds[static_cast<std::size_t>(AheadPrebuild::Unreached)].fetch_add(requests.size(), std::memory_order_relaxed);
+    const auto counted = static_cast<std::uint64_t>(std::ranges::count_if(requests, [](const auto& entry) { return Counted(*entry.second.slot); }));
+    aheadPrebuilds[static_cast<std::size_t>(AheadPrebuild::Unreached)].fetch_add(counted, std::memory_order_relaxed);
     requests.clear();
 }
 

@@ -43,11 +43,26 @@ bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::chrono::milliseconds AsyncDispatchWait();
 std::chrono::milliseconds AsyncComputeWait();
-enum class AheadPrebuild : std::size_t { Requested, Built, Present, Failed, Mismatched, Used, Unreached, Count };
+enum class AheadPrebuild : std::size_t { Requested, Built, Present, Failed, Mismatched, Used, Unreached, SkippedEmpty, Late, Count };
 void NoteAheadPrebuild(AheadPrebuild what);
 std::uint64_t AheadPrebuilds(AheadPrebuild what);
+
+class AheadPrebuildSlot {
+public:
+    void Settle(std::shared_ptr<const ShaderRecompiler::RecompileResult> built, bool request);
+    bool Settled(std::shared_ptr<const ShaderRecompiler::RecompileResult>& built, bool& request) const;
+
+private:
+    mutable std::mutex mutex;
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+    bool requested = false;
+    bool settled = false;
+};
+
+void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<AheadPrebuildSlot> slot);
 void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<const ShaderRecompiler::RecompileResult> result);
 void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const ShaderRecompiler::RecompileResult* result);
+void NoteAheadPrebuildSkipped(std::size_t packetOffset);
 void ForgetAheadPrebuildRequests();
 
 enum class ComputeVariantInputKind : std::uint32_t { Dispatch, User, Buffer, Image, Sampler, Specialization, Table };
