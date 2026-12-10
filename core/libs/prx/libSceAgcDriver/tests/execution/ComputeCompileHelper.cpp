@@ -15,6 +15,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -102,10 +103,14 @@ int main(int argc, char** argv) {
         const auto background = ShaderRecompiler::Recompile(request);
         Require(device->PrebuildComputePipeline(background, request.shader.codeAddress) == AgcDriver::VulkanDevice::ComputePrebuildOutcome::Built, "the background build was not built");
         Require(AgcDriver::BackgroundCompileBudget().PeakBuilds() >= 1u, "a background build of a helper-eligible program did not take the background compile budget");
-        const bool helperConfigured = std::getenv("APS5_COMPUTE_COMPILE_HELPER") != nullptr && std::getenv("APS5_COMPUTE_COMPILE_HELPER")[0] != '\0';
+        const char* helperEnv = std::getenv("APS5_COMPUTE_COMPILE_HELPER");
+        const std::string_view helperValue = helperEnv != nullptr ? std::string_view(helperEnv) : std::string_view{};
+        const bool helperDisabled = helperValue == "0" || helperValue == "off" || helperValue == "none";
         const auto helperCount = device->ComputePipelinesCompiledByHelper();
-        if (helperConfigured) {
-            Require(helperCount >= 1u, "APS5_COMPUTE_COMPILE_HELPER was configured but no pipeline was compiled by the helper");
+        if (helperDisabled) {
+            Require(helperCount == 0u, "APS5_COMPUTE_COMPILE_HELPER was disabled but a pipeline was compiled by the helper");
+        } else {
+            Require(helperCount >= 1u, "compute compile helper was configured or auto-discovered but no pipeline was compiled by the helper");
         }
         AgcDriver::VulkanDevice compiler(AgcDriver::VulkanDevice::CompileOnly{});
         const auto capture = compiler.DescribeComputePipeline(compiled, true);

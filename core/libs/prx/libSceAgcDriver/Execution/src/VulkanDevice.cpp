@@ -103,6 +103,7 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -511,14 +512,84 @@ void ValidateReplayPipelineCache(std::span<const std::byte> data, const VkPhysic
     for (std::size_t index = 0; index < VK_UUID_SIZE; ++index) require(std::to_integer<std::uint8_t>(data[16 + index]) == properties.pipelineCacheUUID[index], "replay pipeline cache UUID differs from the driver");
 }
 
+std::filesystem::path DiscoverComputeCompileHelperPath() {
+    std::error_code error;
+#ifdef _WIN32
+    constexpr std::wstring_view helperName = L"agc_compute_pipeline_replay.exe";
+    const auto modulePath = [](HMODULE module) -> std::filesystem::path {
+        std::wstring buffer(MAX_PATH, L'\0');
+        for (;;) {
+            const DWORD len = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (len == 0u) return {};
+            if (len < buffer.size()) {
+                buffer.resize(len);
+                return std::filesystem::path(buffer);
+            }
+            buffer.resize(buffer.size() * 2u);
+        }
+    };
+    const auto probeDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
+        if (dir.empty()) return {};
+        for (const auto& candidate : {
+                 dir / helperName,
+                 (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
+                 (dir / ".." / "core" / "libs" / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
+             }) {
+            if (std::filesystem::is_regular_file(candidate, error) && !error) return candidate;
+            error.clear();
+        }
+        return {};
+    };
+    HMODULE selfModule = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&DiscoverComputeCompileHelperPath), &selfModule)) {
+        const auto selfPath = modulePath(selfModule);
+        if (const auto found = probeDir(selfPath.parent_path()); !found.empty()) return found;
+    }
+    const auto exePath = modulePath(nullptr);
+    if (const auto found = probeDir(exePath.parent_path()); !found.empty()) return found;
+#else
+    constexpr std::string_view helperName = "agc_compute_pipeline_replay";
+    const auto probeDir = [&](const std::filesystem::path& dir) -> std::filesystem::path {
+        if (dir.empty()) return {};
+        for (const auto& candidate : {
+                 dir / helperName,
+                 (dir / ".." / ".." / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
+                 (dir / ".." / "core" / "libs" / "prx" / "libSceAgcDriver" / helperName).lexically_normal(),
+             }) {
+            if (std::filesystem::is_regular_file(candidate, error) && !error) return candidate;
+            error.clear();
+        }
+        return {};
+    };
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&DiscoverComputeCompileHelperPath), &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
+        if (const auto found = probeDir(std::filesystem::path(info.dli_fname).parent_path()); !found.empty()) return found;
+    }
+    const auto exePath = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error && !exePath.empty()) {
+        if (const auto found = probeDir(exePath.parent_path()); !found.empty()) return found;
+    }
+#endif
+    return {};
+}
+
 std::filesystem::path ReadComputeCompileHelperPath() {
 #ifdef _WIN32
     const wchar_t* value = _wgetenv(L"APS5_COMPUTE_COMPILE_HELPER");
-    return value != nullptr && *value != L'\0' ? std::filesystem::path(value) : std::filesystem::path{};
+    if (value != nullptr && *value != L'\0') {
+        const std::wstring_view text(value);
+        if (text == L"0" || text == L"off" || text == L"none") return {};
+        return std::filesystem::path(value);
+    }
 #else
     const char* value = std::getenv("APS5_COMPUTE_COMPILE_HELPER");
-    return value != nullptr && *value != '\0' ? std::filesystem::path(value) : std::filesystem::path{};
+    if (value != nullptr && *value != '\0') {
+        const std::string_view text(value);
+        if (text == "0" || text == "off" || text == "none") return {};
+        return std::filesystem::path(value);
+    }
 #endif
+    return DiscoverComputeCompileHelperPath();
 }
 
 std::size_t ReadComputeCompileHelperMinWords() {
