@@ -211,6 +211,8 @@ struct SpirvEmitterState {
     std::uint32_t fmaScaleF32Function = 0;
     std::uint32_t reciprocalCorrectionFunction = 0;
     std::uint32_t nanRegionBudget = 0;
+    bool spannedUniformScalarBranches = false;
+    std::unordered_set<std::uint32_t> spannedBroadcastBlocks;
     std::unordered_map<const IrBlock*, std::unordered_set<std::uint64_t>> checkedSrtGuards;
     std::uint32_t pendingSrtGuardFlag = 0;
     std::uint32_t pendingSrtGuardHalf = 0;

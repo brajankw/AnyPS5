@@ -9,6 +9,7 @@
 namespace ShaderRecompiler {
 
 void EmitControlFlow(SpirvValueEmitContext& context, StructuredFunctionState& functionState, const IrProgram& program);
+void PlanSpannedUniformBranches(SpirvEmitterState& state);
 
 }
 

@@ -2014,8 +2014,31 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineReciprocalCorrectionFunction(state);
     {
         std::size_t totalInstructions = 0u;
-        for (const IrBlock* block : program.BlockOrder()) totalInstructions += block->Instructions().size();
+        bool hasBarrierOrWave = false;
+        for (const IrBlock* block : program.BlockOrder()) {
+            totalInstructions += block->Instructions().size();
+            if (!state.spannedWave || hasBarrierOrWave) continue;
+            for (const IrValue* inst : block->Instructions()) {
+                const auto op = inst->Opcode();
+                if (op == IrOpcode::Barrier || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane || op == IrOpcode::Ballot || op == IrOpcode::SwizzleU32 || SharedAccessOf(op) != SharedAccess::None) {
+                    hasBarrierOrWave = true;
+                    break;
+                }
+            }
+            if (!hasBarrierOrWave) {
+                for (const auto& info : program.Metadata().blockInfo) {
+                    if (info.terminator.kind == TerminatorKind::ConditionalBranch && (info.terminator.condition == BranchCondition::ExecZero || info.terminator.condition == BranchCondition::ExecNonZero || info.terminator.condition == BranchCondition::VccZero || info.terminator.condition == BranchCondition::VccNonZero)) {
+                        hasBarrierOrWave = true;
+                        break;
+                    }
+                }
+            }
+        }
         state.nanRegionBudget = totalInstructions <= 8192u ? 64u : 0u;
+        const auto* wg = ShaderWorkgroupInputFor(state);
+        const bool singleWave = wg != nullptr && std::max(wg->threadsNum[0], 1u) * std::max(wg->threadsNum[1], 1u) * std::max(wg->threadsNum[2], 1u) == 64u;
+        state.spannedUniformScalarBranches = state.spannedWave && singleWave && hasBarrierOrWave;
+        PlanSpannedUniformBranches(state);
     }
     for (const IrBlock* block : program.BlockOrder()) {
         const bool needsScratch = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* inst) {
