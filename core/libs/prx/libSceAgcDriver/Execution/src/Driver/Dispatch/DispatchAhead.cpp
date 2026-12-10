@@ -184,7 +184,6 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
     const auto& commands = submission.commands;
     if (!prebuildOnly && submission.shaders != nullptr && from >= PreviewedUntil()) {
         bool hasFurtherDispatch = false;
-        std::size_t previewPackets = 0u;
         std::size_t limit = from < commands.size() ? from + Pm4::PacketWords(commands[from]) : commands.size();
         while (limit < commands.size()) {
             const auto header = commands[limit];
@@ -194,10 +193,8 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
             }
             const auto count = Pm4::PacketWords(header);
             if (limit + count > commands.size()) break;
-            if (prebuildOnly && ++previewPackets > MaxPrebuildPacketsPerWalk) break;
             const auto opcode = (header >> 8u) & 0xffu;
-            if (header == FlipPacketHeader || submission.flips.contains(limit)) break;
-            if (!prebuildOnly && (header == RenderingWaitPacketHeader || opcode == 0x22 || opcode == 0x3f || opcode == 0x3c || opcode == 0x93)) break;
+            if (header == FlipPacketHeader || submission.flips.contains(limit) || header == RenderingWaitPacketHeader || opcode == 0x22 || opcode == 0x3f || opcode == 0x3c || opcode == 0x93) break;
             if (opcode == 0x15 || opcode == 0x16) hasFurtherDispatch = true;
             limit += count;
         }
@@ -221,17 +218,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                 const auto packet = std::span(commands).subspan(scan, count);
                 const auto opcode = (header >> 8u) & 0xffu;
                 const auto next = scan + count;
-                if (opcode == 0x45 && ((packet[1] >> 8u) & 3u) == 0) {
-                    if (prebuildOnly) {
-                        scan = next;
-                        continue;
-                    }
-                    break;
-                }
-                if (prebuildOnly && (header == RenderingWaitPacketHeader || opcode == 0x22 || opcode == 0x3f)) {
-                    scan = next;
-                    continue;
-                }
+                if (opcode == 0x45 && ((packet[1] >> 8u) & 3u) == 0) break;
                 if (opcode == 0x15 || opcode == 0x16) {
                     if (count < (opcode == 0x15 ? 5u : 3u)) break;
                     if (scan > from) {
@@ -284,22 +271,12 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     Pm4::NoteDispatchRegisters(packet, preview);
                 } else if (Pm4::IndirectRegisterOpcode(opcode)) {
                     const auto* found = submission.registerLists.find(scan);
-                    if (count != 5 || found == nullptr || found->size() != static_cast<std::size_t>(packet[4]) * 2 || !Pm4::IndirectRegistersValid(*found)) {
-                        if (prebuildOnly) {
-                            scan = next;
-                            continue;
-                        }
-                        break;
-                    }
+                    if (count != 5 || found == nullptr || found->size() != static_cast<std::size_t>(packet[4]) * 2 || !Pm4::IndirectRegistersValid(*found)) break;
                     Pm4::ExecuteIndirectRegisters(packet, *found, preview);
                 } else if (!Pm4::AccessesMemory(header) && opcode != 0x3c && opcode != 0x93 && opcode != 0x37 && opcode != 0x42 && opcode != 0x46 && opcode != 0x49 && opcode != 0x58) {
                     try {
                         Pm4::Execute(packet, preview);
                     } catch (const std::exception&) {
-                        if (prebuildOnly) {
-                            scan = next;
-                            continue;
-                        }
                         break;
                     }
                 }
