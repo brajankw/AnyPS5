@@ -888,6 +888,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                     else if (outcome == VulkanDevice::ComputePrebuildOutcome::Failed) NoteAheadPrebuild(AheadPrebuild::Failed);
                 });
                 NoteAheadPrebuild(AheadPrebuild::Requested);
+                NoteAheadPrebuildRequest(currentPacketOffset(), address, compiledResult);
             }
         } catch (...) {
             resolvedAhead().erase(currentPacketOffset());
@@ -898,6 +899,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (cached) ++groupStats.resolvedHits;
         return;
     }
+    NoteAheadPrebuildUse(currentPacketOffset(), address, compiledResult.get());
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);

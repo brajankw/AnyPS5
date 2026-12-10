@@ -86,6 +86,7 @@ void Driver::clearResolvedAhead() {
     PreviewedUntil() = 0;
     skippedEmptyIndirectEnd() = 0;
     PrebuiltUntil() = 0;
+    ForgetAheadPrebuildRequests();
     if (WalkingAhead()) {
         PipelinesAtWalk() = VulkanDevice::ComputePipelineCounts().created;
         WalkingAhead() = false;
@@ -498,9 +499,10 @@ void Driver::reportGroupCapture(std::uint32_t queue) {
     const auto built = AheadPrebuilds(AheadPrebuild::Built);
     const auto present = AheadPrebuilds(AheadPrebuild::Present);
     const auto failed = AheadPrebuilds(AheadPrebuild::Failed);
+    const auto mismatched = AheadPrebuilds(AheadPrebuild::Mismatched);
     const auto pipelines = VulkanDevice::ComputePipelineCounts();
-    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] compute prebuilds requested ahead since start: %llu requested, %llu prebuilt, %llu found built, %llu failed, %llu waiting or left to their dispatch; compute pipelines since start: %llu created, %llu ahead, %llu joined at use\n",
-                                         static_cast<unsigned long long>(requested), static_cast<unsigned long long>(built), static_cast<unsigned long long>(present), static_cast<unsigned long long>(failed), static_cast<unsigned long long>(requested - std::min(requested, built + present + failed)),
+    AgcDriver::ProfilePrint_nid_no_patch("[groupcap] compute prebuilds requested ahead since start: %llu requested, %llu prebuilt, %llu found built, %llu failed, %llu waiting or left to their dispatch, %llu whose dispatch used another program or variant; compute pipelines since start: %llu created, %llu ahead, %llu joined at use\n",
+                                         static_cast<unsigned long long>(requested), static_cast<unsigned long long>(built), static_cast<unsigned long long>(present), static_cast<unsigned long long>(failed), static_cast<unsigned long long>(requested - std::min(requested, built + present + failed)), static_cast<unsigned long long>(mismatched),
                                          static_cast<unsigned long long>(pipelines.created), static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.joined));
 }
 

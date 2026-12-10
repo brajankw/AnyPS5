@@ -1,6 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include "Recompiler.hpp"
+#include "ThreadOwned.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -11,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -158,6 +162,38 @@ void NoteAheadPrebuild(AheadPrebuild what) {
 
 std::uint64_t AheadPrebuilds(AheadPrebuild what) {
     return aheadPrebuilds[static_cast<std::size_t>(what)].load(std::memory_order_relaxed);
+}
+
+namespace {
+
+struct AheadPrebuildRequest {
+    std::uint64_t address = 0;
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+};
+
+std::map<std::size_t, AheadPrebuildRequest>& AheadPrebuildRequests() {
+    static thread_local std::map<std::size_t, AheadPrebuildRequest>* requests = nullptr;
+    return ShaderRecompiler::ThreadOwned(requests);
+}
+
+}
+
+void NoteAheadPrebuildRequest(std::size_t packetOffset, std::uint64_t address, std::shared_ptr<const ShaderRecompiler::RecompileResult> result) {
+    AheadPrebuildRequests()[packetOffset] = {address, std::move(result)};
+}
+
+void NoteAheadPrebuildUse(std::size_t packetOffset, std::uint64_t address, const ShaderRecompiler::RecompileResult* result) {
+    auto& requests = AheadPrebuildRequests();
+    const auto found = requests.find(packetOffset);
+    if (found == requests.end()) return;
+    const auto request = std::move(found->second);
+    requests.erase(found);
+    if (result == nullptr) return;
+    if (request.address != address || (request.result.get() != result && !(Graphics::DescribedPipelineIdentity(*request.result) == Graphics::DescribedPipelineIdentity(*result)))) NoteAheadPrebuild(AheadPrebuild::Mismatched);
+}
+
+void ForgetAheadPrebuildRequests() {
+    AheadPrebuildRequests().clear();
 }
 
 SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}

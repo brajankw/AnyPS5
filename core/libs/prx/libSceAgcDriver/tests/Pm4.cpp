@@ -16,6 +16,7 @@
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -271,6 +272,41 @@ void testValidationMessages() {
     check(validationMessage(makePacket(0x79, {0x342, 4}, 1), 0x20).empty(), "a tag marker was rejected on a compute queue");
     check(validationMessage(makePacket(0x79, {0x342}, 1), 0) == "register packet has no values", "a short tag marker message changed");
     check(validationMessage(makePacket(0x79, {0x342, 4}, 0), 0).empty(), "an unpredicated write of the tag register was rejected");
+}
+
+void testAheadPrebuildMismatches() {
+    using namespace AgcDriver::DriverDetail;
+    const auto result = [](std::uint32_t word) {
+        auto made = std::make_shared<ShaderRecompiler::RecompileResult>();
+        made->spirv = ShaderRecompiler::InternSpirv({0x07230203u, 0x00010000u, 0u, 1u, 0u, word});
+        return std::shared_ptr<const ShaderRecompiler::RecompileResult>(std::move(made));
+    };
+    const auto mismatched = [] { return AheadPrebuilds(AheadPrebuild::Mismatched); };
+    const auto start = mismatched();
+    const auto first = result(1u);
+    NoteAheadPrebuildRequest(4u, 0x1000u, first);
+    NoteAheadPrebuildUse(4u, 0x1000u, first.get());
+    check(mismatched() == start, "a dispatch that used the result requested ahead was counted as a mismatch");
+    NoteAheadPrebuildRequest(4u, 0x1000u, first);
+    NoteAheadPrebuildUse(4u, 0x1000u, result(1u).get());
+    check(mismatched() == start, "a dispatch that used an equal variant was counted as a mismatch");
+    NoteAheadPrebuildRequest(4u, 0x1000u, first);
+    NoteAheadPrebuildUse(4u, 0x1000u, result(2u).get());
+    check(mismatched() == start + 1u, "a dispatch that used another variant than the one requested ahead was not counted");
+    NoteAheadPrebuildRequest(8u, 0x1000u, first);
+    NoteAheadPrebuildUse(8u, 0x2000u, first.get());
+    check(mismatched() == start + 2u, "a dispatch that ran another program than the one requested ahead was not counted");
+    NoteAheadPrebuildUse(8u, 0x2000u, result(2u).get());
+    check(mismatched() == start + 2u, "one request ahead was compared with two dispatches");
+    NoteAheadPrebuildRequest(12u, 0x1000u, first);
+    NoteAheadPrebuildUse(16u, 0x1000u, result(2u).get());
+    NoteAheadPrebuildUse(12u, 0x1000u, nullptr);
+    NoteAheadPrebuildUse(12u, 0x1000u, result(2u).get());
+    check(mismatched() == start + 2u, "a dispatch at another packet or without a module was compared with a request ahead");
+    NoteAheadPrebuildRequest(20u, 0x1000u, first);
+    ForgetAheadPrebuildRequests();
+    NoteAheadPrebuildUse(20u, 0x1000u, result(2u).get());
+    check(mismatched() == start + 2u, "a request ahead outlived its submission");
 }
 
 void testContextRegRmw() {
@@ -3584,6 +3620,11 @@ void testPredicatedIndirectBufferKeepsBusyPipeline() {
 int main(int argc, char** argv) {
     mainStart = std::chrono::steady_clock::now();
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "ahead-prebuild-mismatch") {
+            testAheadPrebuildMismatches();
+            std::puts("PM4 ahead prebuild mismatch test passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
             std::puts("PM4 CONTEXT_REG_RMW test passed");
