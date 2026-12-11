@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -428,6 +429,38 @@ void testHostMemoryLine() {
     const auto line = HostMemoryLine(sample);
     for (const char* part : {"private 20000 MiB", "working set 18000 MiB", "guest arena committed 9000 MiB private and 500 MiB mapped in 42 regions", "dispatch cache 8192 entries 700 MiB", "draw cache 100 entries 250 MiB", "compiles in flight 2 charged 50 MiB", "queue-0 commits outstanding 17", "pipeline journal loaded 56 MiB", "shader disk cache mapped 3000 MiB", "host imports 1200 MiB", "result memo 300 MiB in tables of 20 MiB", "resource plans 90 680 MiB", "remainder 9000 MiB"}) {
         check(line.find(part) != std::string::npos, (std::string("the host memory line lacks \"") + part + "\": " + line).c_str());
+    }
+    using AgcDriver::Graphics::ImportRelease;
+    using AgcDriver::Graphics::ImportRequester;
+    const auto release = [](ImportRelease reason) { return static_cast<std::size_t>(reason); };
+    const auto requester = [](ImportRequester kind) { return static_cast<std::size_t>(kind); };
+    AgcDriver::Graphics::HostImportCensus before;
+    before.made = {10, 100 * MiB};
+    before.released = {4, 40 * MiB};
+    before.releasedFor[release(ImportRelease::Replaced)] = {4, 40 * MiB};
+    before.madeBy[requester(ImportRequester::Build)] = 10;
+    auto after = before;
+    after.live = {9, 900 * MiB};
+    after.distinctBytes = 900 * MiB;
+    after.retiredPinnedBytes = 3 * MiB;
+    after.made = {16, 700 * MiB};
+    after.released = {7, 70 * MiB};
+    after.releasedFor[release(ImportRelease::Replaced)] = {5, 50 * MiB};
+    after.releasedFor[release(ImportRelease::Budget)] = {2, 20 * MiB};
+    after.madeBy[requester(ImportRequester::Build)] = 14;
+    after.madeBy[requester(ImportRequester::Access)] = 2;
+    after.liveBy[requester(ImportRequester::Build)] = {7, 800 * MiB};
+    after.liveBy[requester(ImportRequester::Access)] = {2, 100 * MiB};
+    after.lastUse = {{{3, 300 * MiB}, {2, 200 * MiB}, {4, 400 * MiB}}};
+    after.inArena = {6, 500 * MiB};
+    after.inMapperWindow = {2, 300 * MiB};
+    after.aliased = {1, 64 * MiB};
+    after.recent = std::chrono::seconds(10);
+    after.older = std::chrono::minutes(1);
+    sample.hostImportCensus = AgcDriver::Graphics::FormatHostImportCensus(after, before);
+    const auto withImports = HostMemoryLine(sample);
+    for (const char* part : {"host imports 1200 MiB (guest memory; host imports 9 (900 MiB) live over 900 MiB distinct, 3 MiB retired and still pinned;", "since the last line made 6 (600 MiB), released 3 (30 MiB) (replaced 1 (10 MiB), budget 2 (20 MiB), unregistered 0 (0 MiB), unmapped 0 (0 MiB), label 0 (0 MiB))", "live by last use: within 10 s 3 (300 MiB), within 60 s 2 (200 MiB), older 4 (400 MiB)", "build 7 (800 MiB) (4), access 2 (100 MiB) (2)", "live in the guest arena 6 (500 MiB), in the mapper window 2 (300 MiB), elsewhere 1 (100 MiB); through alias views 1 (64 MiB))"}) {
+        check(withImports.find(part) != std::string::npos, (std::string("the host memory line lacks the import census part \"") + part + "\": " + withImports).c_str());
     }
     sample.guestPrivateBytes.reset();
     check(!HostMemoryRemainder(sample) && HostMemoryLine(sample).find("remainder unknown") != std::string::npos, "the host memory line gave a remainder without the guest's private bytes");

@@ -17,6 +17,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -28,6 +29,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -5936,6 +5938,82 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     importValidityGrowthBoundTests(context);
     importValidityCachedBudgetTests(context);
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
+}
+
+namespace {
+
+struct IdleImportBlocks {
+    static constexpr std::size_t Bytes = 65536;
+    Context importing;
+    std::array<void*, 3> blocks{};
+    std::array<std::uintptr_t, 3> at{};
+
+    explicit IdleImportBlocks(const Context& context) : importing(context) {
+        ClearHostImports(context.device);
+        importing.hostImportAlignment = Bytes;
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            blocks[index] = ::operator new(Bytes, std::align_val_t{Bytes});
+            at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
+            Change(index, true);
+        }
+    }
+    IdleImportBlocks(const IdleImportBlocks&) = delete;
+    IdleImportBlocks& operator=(const IdleImportBlocks&) = delete;
+    ~IdleImportBlocks() {
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            if (blocks[index] != nullptr) Change(index, false);
+        }
+        for (auto* block : blocks) ::operator delete(block, std::align_val_t{Bytes});
+    }
+
+    void Change(std::size_t index, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, blocks[index], Bytes, true, false, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, blocks[index]);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+
+    std::uint64_t Use(std::size_t index) {
+        GuestBufferMemory leased(importing);
+        leased.AddReadable(at[index], 32);
+        leased.Upload(false);
+        leased.WriteBack();
+        return HostImportSerial(importing, at[index], 16, false);
+    }
+
+    bool Covers(std::size_t index) const {
+        return HostImportCovers(importing, at[index], 16);
+    }
+};
+
+constexpr auto IdlePause = std::chrono::milliseconds(150);
+
+std::uint64_t releasedFor(ImportRelease reason) {
+    return TakeHostImportCensus().releasedFor[static_cast<std::size_t>(reason)].imports;
+}
+
+}
+
+void RunHostImportCensusTests(const Context& context) {
+    IdleImportBlocks fixture(context);
+    Require(fixture.Use(0) != 0 && fixture.Use(1) != 0, "the census fixture did not import its ranges");
+    NoteHostImportFrame();
+    std::this_thread::sleep_for(IdlePause);
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0, "the census fixture lost the import in use");
+    const auto census = TakeHostImportCensus(std::chrono::milliseconds(40), std::chrono::milliseconds(80));
+    std::uint64_t byRequester = 0;
+    for (const auto& requested : census.liveBy) byRequester += requested.imports;
+    Require(census.live.imports == 2 && census.live.bytes == 2 * IdleImportBlocks::Bytes && census.distinctBytes == census.live.bytes && census.live.bytes == HostImportLiveBytes() && byRequester == 2, "the host import census does not count the two live imports once each");
+    Require(census.lastUse[0].imports == 1 && census.lastUse[1].imports == 0 && census.lastUse[2].imports == 1 && census.lastUse[2].bytes == IdleImportBlocks::Bytes, "the host import census does not age the unused import past the older bound and the used one within the recent bound");
+    const auto unmapped = releasedFor(ImportRelease::Unmapped);
+    const auto released = TakeHostImportCensus().released;
+    fixture.Change(0, false);
+    Require(fixture.Use(1) != 0 && !fixture.Covers(0), "the import of a range that left the registered set was kept");
+    fixture.Change(0, true);
+    const auto after = TakeHostImportCensus();
+    Require(after.releasedFor[static_cast<std::size_t>(ImportRelease::Unmapped)].imports == unmapped + 1 && after.released.imports == released.imports + 1 && after.released.bytes == released.bytes + IdleImportBlocks::Bytes, "the census did not count the import released when its range was removed as one release for unmapping");
+    std::cout << "the host import census counts live imports by requester and last use, and releases by reason\n";
 }
 
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {

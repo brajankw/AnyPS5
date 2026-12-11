@@ -421,6 +421,11 @@ struct RetiredDirectImport {
 };
 #endif
 
+struct UseMark {
+    std::chrono::steady_clock::time_point at;
+    std::uint64_t counter;
+};
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -511,6 +516,9 @@ struct HostImports {
     std::uint64_t recentEpoch = std::numeric_limits<std::uint64_t>::max();
     std::size_t recentSize = 0;
     std::size_t recentNext = 0;
+    std::deque<UseMark> useMarks;
+    HostImportTally released;
+    std::array<HostImportTally, ImportReleaseCount> releasedFor{};
 };
 
 HostImports& Imports() {
@@ -745,7 +753,7 @@ bool retireFreesAtOnce(bool hold) {
 
 std::atomic<std::uint64_t> retiredImports{0};
 
-void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, bool hold = true) {
+void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, ImportRelease reason, bool hold = true) {
 #ifdef _WIN32
     auto* reading = forgetSettle(state, it->first);
 #endif
@@ -757,6 +765,10 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     bumpEpoch(state);
     retiredImports.fetch_add(1, std::memory_order_release);
     state.liveBytes -= it->second.pinnedBytes;
+    ++state.released.imports;
+    state.released.bytes += it->second.pinnedBytes;
+    ++state.releasedFor[static_cast<std::size_t>(reason)].imports;
+    state.releasedFor[static_cast<std::size_t>(reason)].bytes += it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
 #ifdef _WIN32
@@ -2156,10 +2168,29 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
         if (oldest == state.imports.end()) break;
         freed += oldest->second.pinnedBytes;
         noteRetiredUnwatched(unwatched, oldest->second, lease);
-        retireImport(context.device, state, oldest, lease);
+        retireImport(context.device, state, oldest, lease, ImportRelease::Budget);
     }
     rewatchRetired(state, std::move(unwatched));
     return freed;
+}
+
+constexpr std::size_t UseMarkLimit = 1024;
+
+void markUses(HostImports& state, std::chrono::steady_clock::time_point now) {
+    const auto keep = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::minutes(1) + std::chrono::seconds(1));
+    const auto every = std::max<std::chrono::steady_clock::duration>(std::chrono::milliseconds(1), keep / UseMarkLimit);
+    if (!state.useMarks.empty() && now - state.useMarks.back().at < every) return;
+    state.useMarks.push_back({now, state.useCounter});
+    while (state.useMarks.size() > 1 && (now - state.useMarks[1].at >= keep || state.useMarks.size() > 2 * UseMarkLimit)) state.useMarks.pop_front();
+}
+
+std::uint64_t usedBy(const HostImports& state, std::chrono::steady_clock::time_point at) {
+    std::uint64_t counter = 0;
+    for (const auto& mark : state.useMarks) {
+        if (mark.at > at) break;
+        counter = mark.counter;
+    }
+    return counter;
 }
 
 std::uint64_t queryPhysicalMemoryBytes() {
@@ -2570,7 +2601,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
             break;
         }
         noteRetiredUnwatched(unwatched, oldest->second, lease);
-        retireImport(context.device, state, oldest, lease);
+        retireImport(context.device, state, oldest, lease, ImportRelease::Label);
     }
     rewatchRetired(state, std::move(unwatched));
     return reserved;
@@ -2716,6 +2747,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     entry.memoryBase = base;
     entry.pinnedBytes = bytes;
     entry.backingSerial = entry.ranges.size() == 1 ? entry.range->backingSerial : 0;
+    entry.requester = requester;
     const auto failedBlockImport = [&]() -> const HostImport* {
         ++counts.failed;
         state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
@@ -2899,7 +2931,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     for (auto it = first; it != state.imports.end() && it->first < base + bytes;) {
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
-        retireImport(context.device, state, it, lease);
+        retireImport(context.device, state, it, lease, ImportRelease::Replaced);
         it = next;
     }
     if (const auto held = !freed && immediate ? budgetedLive(state) : pinnedTotal(state); !label && held + bytes > budget) retireLeastRecent(context, state, lease, held + bytes - budget, base, base + bytes);
@@ -3077,7 +3109,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         if (trace && leasedRangeOwner(lease, it->first, it->first + it->second.bytes) != nullptr) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx retired: the range was mapped again\n", static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.bytes));
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
-        retireImport(context.device, state, it, lease);
+        retireImport(context.device, state, it, lease, ImportRelease::Unregistered);
         return next;
     };
     if (whole) {
@@ -4657,7 +4689,7 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
                     break;
                 }
                 const auto next = std::next(it);
-                retireImport(imports.device, imports, it, lease, false);
+                retireImport(imports.device, imports, it, lease, ImportRelease::Unmapped, false);
                 it = next;
                 retired = true;
             }
@@ -5289,7 +5321,9 @@ void NoteHostImportFrame() {
     state.previousFrameFloor = state.frameFloor;
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
+    markUses(state, std::chrono::steady_clock::now());
 }
+
 
 std::uint64_t HostImportEpoch() {
     auto& state = Imports();
@@ -5474,6 +5508,82 @@ void ReportHostImports() {
     const auto counts = HostImportCounters();
     if (std::all_of(counts.requesters.begin(), counts.requesters.end(), [](const HostImportRequesterCounts& requested) { return requested.made == 0 && requested.refused == 0 && requested.failed == 0; })) return;
     std::fprintf(stderr, "[gpu] host imports at shutdown: %s\n", FormatHostImportCounts(counts).c_str());
+}
+
+const char* ImportReleaseName(ImportRelease reason) {
+    switch (reason) {
+        case ImportRelease::Replaced: return "replaced";
+        case ImportRelease::Budget: return "budget";
+        case ImportRelease::Unregistered: return "unregistered";
+        case ImportRelease::Unmapped: return "unmapped";
+        case ImportRelease::Label: return "label";
+    }
+    return "unknown";
+}
+
+HostImportCensus TakeHostImportCensus(std::chrono::steady_clock::duration recent, std::chrono::steady_clock::duration older) {
+    std::uintptr_t arenaBase = 0;
+    std::size_t arenaBytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
+    std::uintptr_t mapperBase = 0;
+    std::size_t mapperBytes = 0;
+    int mapperError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapperBase, &mapperBytes, &mapperError);
+    const auto within = [](std::uint64_t base, std::uint64_t bytes, std::uint64_t first, std::uint64_t size) { return base >= first && base - first < size && bytes <= size - (base - first); };
+    HostImportCensus census;
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    const auto now = std::chrono::steady_clock::now();
+    markUses(state, now);
+    const auto usedRecently = usedBy(state, now - recent);
+    const auto usedBefore = usedBy(state, now - older);
+    std::uint64_t coveredTo = 0;
+    for (const auto& [base, entry] : state.imports) {
+        const auto add = [&](HostImportTally& tally) {
+            ++tally.imports;
+            tally.bytes += entry.bytes;
+        };
+        add(census.live);
+        add(census.liveBy[static_cast<std::size_t>(entry.requester)]);
+        const auto use = effectiveUse(state, entry);
+        add(census.lastUse[use > usedRecently ? 0 : use > usedBefore ? 1 : 2]);
+        if (within(entry.base, entry.bytes, arenaBase, arenaBytes)) add(census.inArena);
+        else if (within(entry.base, entry.bytes, mapperBase, mapperBytes)) add(census.inMapperWindow);
+        if (entry.alias != nullptr) add(census.aliased);
+        const auto end = entry.base + entry.bytes;
+        if (end > coveredTo) census.distinctBytes += end - std::max(coveredTo, entry.base);
+        coveredTo = std::max(coveredTo, end);
+    }
+    census.retiredPinnedBytes = retiredPinnedBytes.load(std::memory_order_acquire);
+    for (std::size_t index = 0; index < state.counts.size(); ++index) {
+        census.made.imports += state.counts[index].made;
+        census.made.bytes += state.counts[index].madeBytes;
+        census.madeBy[index] = state.counts[index].made;
+    }
+    census.released = state.released;
+    census.releasedFor = state.releasedFor;
+    census.recent = recent;
+    census.older = older;
+    return census;
+}
+
+std::string FormatHostImportCensus(const HostImportCensus& now, const HostImportCensus& before) {
+    const auto mib = [](std::uint64_t bytes) { return std::to_string(bytes >> 20u) + " MiB"; };
+    const auto tally = [&](const HostImportTally& counted) { return std::to_string(counted.imports) + " (" + mib(counted.bytes) + ")"; };
+    const auto since = [](const HostImportTally& later, const HostImportTally& earlier) { return HostImportTally{later.imports - std::min(later.imports, earlier.imports), later.bytes - std::min(later.bytes, earlier.bytes)}; };
+    const auto seconds = [](std::chrono::steady_clock::duration span) { return std::to_string(std::chrono::duration_cast<std::chrono::seconds>(span).count()) + " s"; };
+    std::string text = "host imports " + tally(now.live) + " live over " + mib(now.distinctBytes) + " distinct, " + mib(now.retiredPinnedBytes) + " retired and still pinned";
+    text += "; since the last line made " + tally(since(now.made, before.made)) + ", released " + tally(since(now.released, before.released)) + " (";
+    for (std::size_t index = 0; index < now.releasedFor.size(); ++index) {
+        text += std::string(index == 0 ? "" : ", ") + ImportReleaseName(static_cast<ImportRelease>(index)) + " " + tally(since(now.releasedFor[index], before.releasedFor[index]));
+    }
+    text += "); live by last use: within " + seconds(now.recent) + " " + tally(now.lastUse[0]) + ", within " + seconds(now.older) + " " + tally(now.lastUse[1]) + ", older " + tally(now.lastUse[2]);
+    text += "; live by requester (made since the last line):";
+    for (std::size_t index = 0; index < now.liveBy.size(); ++index) {
+        text += std::string(index == 0 ? " " : ", ") + ImportRequesterName(static_cast<ImportRequester>(index)) + " " + tally(now.liveBy[index]) + " (" + std::to_string(now.madeBy[index] - std::min(now.madeBy[index], before.madeBy[index])) + ")";
+    }
+    text += "; live in the guest arena " + tally(now.inArena) + ", in the mapper window " + tally(now.inMapperWindow) + ", elsewhere " + tally(since(since(now.live, now.inArena), now.inMapperWindow)) + "; through alias views " + tally(now.aliased);
+    return text;
 }
 
 HostImportUse MeasureHostImportUse() {

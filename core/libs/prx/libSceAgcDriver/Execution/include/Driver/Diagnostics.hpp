@@ -214,6 +214,7 @@ struct HostMemorySample {
     std::uint64_t journalLoadedBytes = 0;
     std::uint64_t diskCacheMappedBytes = 0;
     std::uint64_t hostImportBytes = 0;
+    std::string hostImportCensus;
 };
 
 std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample);

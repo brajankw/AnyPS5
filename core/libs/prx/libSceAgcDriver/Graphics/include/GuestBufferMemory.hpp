@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -28,6 +29,9 @@ struct GuestMemorySnapshot {
     std::span<const std::byte> bytes;
     bool compared = false;
 };
+
+enum class ImportRequester : std::uint8_t { Map, Build, Access, Join, Segment, ColorTarget, Label };
+inline constexpr std::size_t ImportRequesterCount = 7;
 
 // A guest allocation imported with VK_EXT_external_memory_host, usable by the GPU in place.
 struct HostImport {
@@ -55,6 +59,7 @@ struct HostImport {
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
+    ImportRequester requester = ImportRequester::Access;
 };
 
 inline VkDeviceSize HostImportOffset(const HostImport& import, std::uint64_t address) {
@@ -97,9 +102,6 @@ ImportWatch PrepareImportWatch(const Context& context);
 void SetImportWatch(const Context& context, ImportWatch watch);
 bool DmaBufImportSelected(const Context& context);
 
-enum class ImportRequester : std::uint8_t { Map, Build, Access, Join, Segment, ColorTarget, Label };
-inline constexpr std::size_t ImportRequesterCount = 7;
-
 struct HostImportRequesterCounts {
     std::uint64_t made = 0;
     std::uint64_t madeBytes = 0;
@@ -125,6 +127,35 @@ const char* ImportRequesterName(ImportRequester requester);
 HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
+
+enum class ImportRelease : std::uint8_t { Replaced, Budget, Unregistered, Unmapped, Label };
+inline constexpr std::size_t ImportReleaseCount = 5;
+
+struct HostImportTally {
+    std::uint64_t imports = 0;
+    std::uint64_t bytes = 0;
+};
+
+struct HostImportCensus {
+    HostImportTally live;
+    std::uint64_t distinctBytes = 0;
+    std::uint64_t retiredPinnedBytes = 0;
+    HostImportTally made;
+    HostImportTally released;
+    std::array<HostImportTally, ImportReleaseCount> releasedFor{};
+    std::array<HostImportTally, ImportRequesterCount> liveBy{};
+    std::array<std::uint64_t, ImportRequesterCount> madeBy{};
+    std::array<HostImportTally, 3> lastUse{};
+    HostImportTally inArena;
+    HostImportTally inMapperWindow;
+    HostImportTally aliased;
+    std::chrono::steady_clock::duration recent{};
+    std::chrono::steady_clock::duration older{};
+};
+
+const char* ImportReleaseName(ImportRelease reason);
+HostImportCensus TakeHostImportCensus(std::chrono::steady_clock::duration recent = std::chrono::seconds(10), std::chrono::steady_clock::duration older = std::chrono::minutes(1));
+std::string FormatHostImportCensus(const HostImportCensus& now, const HostImportCensus& before);
 
 struct HostImportUse {
     bool measured = false;

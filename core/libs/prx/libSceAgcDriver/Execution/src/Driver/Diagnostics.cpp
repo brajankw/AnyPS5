@@ -694,7 +694,7 @@ std::string HostMemoryLine(const HostMemorySample& sample) {
     line += ", draw cache " + std::to_string(sample.drawEntries) + " entries " + mib(sample.drawBytes);
     line += ", compiles in flight " + std::to_string(sample.compilesInFlight) + " charged " + mib(sample.compileChargedBytes);
     line += ", result memo " + mib(sample.resultMemoBytes) + " in tables of " + mib(sample.resultMemoTableBytes) + ", resource plans " + std::to_string(sample.resourcePlans) + " " + mib(sample.resourcePlanBytes);
-    line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views), host imports " + mib(sample.hostImportBytes) + " (guest memory)";
+    line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views), host imports " + mib(sample.hostImportBytes) + " (guest memory" + (sample.hostImportCensus.empty() ? std::string() : "; " + sample.hostImportCensus) + ")";
     const auto remainder = HostMemoryRemainder(sample);
     if (!remainder) {
         line += "; remainder unknown";
@@ -929,10 +929,14 @@ void StartHostMemoryReporter() {
             std::unique_lock lock(reporter.mutex);
             std::uint64_t ticks = 0;
             std::uint64_t censusPrivate = 0;
+            Graphics::HostImportCensus imports;
             while (!reporter.wake.wait_for(lock, std::chrono::seconds(10), [&] { return reporter.stopping; })) {
                 lock.unlock();
                 try {
-                    const auto sample = SampleHostMemory();
+                    auto sample = SampleHostMemory();
+                    const auto census = Graphics::TakeHostImportCensus();
+                    sample.hostImportCensus = Graphics::FormatHostImportCensus(census, imports);
+                    imports = census;
                     AgcDriver::ProfilePrint_nid_no_patch("%s", HostMemoryLine(sample).c_str());
                     const auto privateBytes = sample.privateBytes.value_or(0);
                     if (ticks++ % 3u == 0u || privateBytes >= censusPrivate + (std::uint64_t{1} << 30u)) {

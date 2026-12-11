@@ -17972,6 +17972,16 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-import-census") {
+            mock = MockVulkan{};
+            auto context = mockContext();
+            context.bufferDeviceAddress = true;
+            context.limits.maxStorageBufferRange = 1u << 27;
+            RunHostImportCensusTests(context);
+            AgcDriver::Graphics::ClearHostImports(context.device);
+            Require(mock.live == 0, "the host import census test leaked Vulkan objects");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-validity") {
             mock = MockVulkan{};
             auto context = mockContext();
