@@ -22,6 +22,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -517,6 +518,126 @@ void NoteComputeVariant(std::uint64_t program, const ShaderRecompiler::Recompile
     AppendComputeVariantInputs(inputs, result, snapshot, info);
     const auto identity = Graphics::DescribedPipelineIdentity(result);
     if (const auto line = log.Note(program, identity.high, result.variantId, result.spirv.size(), ahead, std::move(inputs))) AgcDriver::ProfilePrint_nid_no_patch("%s", line->c_str());
+}
+
+MaterializeInputHashes HashMaterializeInputs(const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request) {
+    MaterializeInputHashes hashes{};
+    const auto at = [&](MaterializeInput input) -> std::uint64_t& { return hashes[static_cast<std::size_t>(input)]; };
+    for (auto& hash : hashes) hash = 0xcbf29ce484222325ull;
+    const auto mix = [](std::uint64_t& hash, std::uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    const auto mixWords = [&](std::uint64_t& hash, std::span<const std::uint32_t> words) {
+        mix(hash, words.size());
+        for (const auto word : words) mix(hash, word);
+    };
+    mix(at(MaterializeInput::ImageAddresses), snapshot.images.size());
+    mix(at(MaterializeInput::ImageWords), snapshot.images.size());
+    for (const auto& image : snapshot.images) {
+        mix(at(MaterializeInput::ImageAddresses), image.dwords[0]);
+        mix(at(MaterializeInput::ImageAddresses), image.dwords[1] & 0xffu);
+        mix(at(MaterializeInput::ImageWords), image.dwordCount);
+        mix(at(MaterializeInput::ImageWords), image.dwords[1] & ~0xffu);
+        for (std::uint32_t word = 2; word < image.dwordCount && word < image.dwords.size(); ++word) mix(at(MaterializeInput::ImageWords), image.dwords[word]);
+    }
+    mix(at(MaterializeInput::BufferAddresses), snapshot.buffers.size());
+    mix(at(MaterializeInput::BufferWords), snapshot.buffers.size());
+    for (const auto& buffer : snapshot.buffers) {
+        mix(at(MaterializeInput::BufferAddresses), buffer.dwords[0]);
+        mix(at(MaterializeInput::BufferAddresses), buffer.dwords[1] & 0xffffu);
+        mix(at(MaterializeInput::BufferWords), buffer.dwordCount);
+        mix(at(MaterializeInput::BufferWords), buffer.dwords[1] & ~0xffffu);
+        for (std::uint32_t word = 2; word < buffer.dwordCount && word < buffer.dwords.size(); ++word) mix(at(MaterializeInput::BufferWords), buffer.dwords[word]);
+    }
+    mix(at(MaterializeInput::Samplers), snapshot.samplers.size());
+    for (const auto& sampler : snapshot.samplers) {
+        for (std::uint32_t word = 0; word < sampler.dwordCount && word < sampler.dwords.size(); ++word) mix(at(MaterializeInput::Samplers), sampler.dwords[word]);
+    }
+    mixWords(at(MaterializeInput::UserData), snapshot.userData);
+    mixWords(at(MaterializeInput::FlattenedSrt), snapshot.flattenedSrt);
+    mix(at(MaterializeInput::ImageTables), snapshot.tables.tables.size());
+    for (const auto& table : snapshot.tables.tables) {
+        mix(at(MaterializeInput::ImageTables), table.base);
+        mix(at(MaterializeInput::ImageTables), table.size);
+        mix(at(MaterializeInput::ImageTables), table.codes.Hash());
+        mix(at(MaterializeInput::ImageTables), table.words.Hash());
+    }
+    mix(at(MaterializeInput::RegisteredViews), snapshot.registeredImages.size());
+    for (const auto& view : snapshot.registeredImages) {
+        mix(at(MaterializeInput::RegisteredViews), view.address);
+        mix(at(MaterializeInput::RegisteredViews), view.allocationAddress);
+        mix(at(MaterializeInput::RegisteredViews), view.backingSerial);
+    }
+    if (request.context.vertex) {
+        const auto& vertex = *request.context.vertex;
+        const auto count = std::min<std::size_t>(vertex.resourcesNum, vertex.resources.size());
+        mix(at(MaterializeInput::VertexInputs), count);
+        for (std::size_t index = 0; index < count; ++index) {
+            for (const auto field : vertex.resources[index].fields) mix(at(MaterializeInput::VertexInputs), field);
+        }
+    }
+    return hashes;
+}
+
+MaterializeLog::MaterializeLog(std::size_t programLimit) : programLimit(programLimit) {}
+
+void MaterializeLog::Note(std::uint64_t program, const MaterializeInputHashes& inputs, double ms) {
+    std::lock_guard lock(mutex);
+    ++counts.calls;
+    const auto found = last.find(program);
+    if (ms >= SlowMaterializeMs) {
+        ++counts.slow;
+        counts.slowMs += ms;
+        if (ms > counts.slowestMs) {
+            counts.slowestMs = ms;
+            counts.slowestProgram = program;
+        }
+        if (found == last.end()) {
+            ++counts.firstSeen;
+        } else {
+            bool changed = false;
+            for (std::size_t input = 0; input < inputs.size(); ++input) {
+                if (found->second[input] == inputs[input]) continue;
+                ++counts.changed[input];
+                changed = true;
+            }
+            if (!changed) ++counts.unchanged;
+        }
+    }
+    if (found != last.end()) {
+        found->second = inputs;
+        return;
+    }
+    if (last.size() >= programLimit) last.clear();
+    last.emplace(program, inputs);
+}
+
+MaterializeLog::Counts MaterializeLog::Take() {
+    std::lock_guard lock(mutex);
+    return std::exchange(counts, Counts{});
+}
+
+std::string MaterializeLog::Line(const Counts& counts) {
+    static constexpr std::array<const char*, static_cast<std::size_t>(MaterializeInput::Count)> names{"image addresses", "other image words", "buffer addresses", "other buffer words", "samplers", "user data", "flattened SRT", "image tables", "registered image views", "vertex inputs"};
+    char head[256];
+    std::snprintf(head, sizeof(head), "[materialize] (10 s): %llu shader stages materialized, %llu took %.1f ms or more, %.1f ms in all; what the slow ones changed since their program's previous capture:", static_cast<unsigned long long>(counts.calls), static_cast<unsigned long long>(counts.slow), SlowMaterializeMs, counts.slowMs);
+    std::string line = head;
+    for (std::size_t input = 0; input < names.size(); ++input) line += std::string(" ") + names[input] + " " + std::to_string(counts.changed[input]) + ",";
+    char tail[192];
+    std::snprintf(tail, sizeof(tail), " none of these %llu, first capture of their program %llu; slowest program 0x%llx in %.1f ms\n", static_cast<unsigned long long>(counts.unchanged), static_cast<unsigned long long>(counts.firstSeen), static_cast<unsigned long long>(counts.slowestProgram), counts.slowestMs);
+    return line + tail;
+}
+
+void NoteMaterialize(std::uint64_t program, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request, double ms) {
+    static MaterializeLog log(8192);
+    static std::atomic<std::chrono::steady_clock::rep> nextReport{0};
+    log.Note(program, HashMaterializeInputs(snapshot, request), ms);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto due = nextReport.load(std::memory_order_relaxed);
+    if (now < due || !nextReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) return;
+    if (due == 0) return;
+    AgcDriver::ProfilePrint_nid_no_patch("%s", MaterializeLog::Line(log.Take()).c_str());
 }
 
 SlidingWaitBudget::SlidingWaitBudget(Clock::duration perWait, Clock::duration window, Clock::duration total) : perWait(perWait), window(window), total(total) {}

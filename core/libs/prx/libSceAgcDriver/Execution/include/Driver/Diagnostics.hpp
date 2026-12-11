@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DIAGNOSTICS_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <vector>
 
 namespace ShaderRecompiler {
+struct RecompileRequest;
 struct RecompileResult;
 struct ResourceSnapshot;
 struct ShaderInfo;
@@ -126,6 +128,37 @@ private:
 };
 
 void NoteComputeVariant(std::uint64_t program, const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceSnapshot* snapshot, const ShaderRecompiler::ShaderInfo* info, std::vector<ComputeVariantInput> inputs, bool ahead);
+
+enum class MaterializeInput : std::size_t { ImageAddresses, ImageWords, BufferAddresses, BufferWords, Samplers, UserData, FlattenedSrt, ImageTables, RegisteredViews, VertexInputs, Count };
+using MaterializeInputHashes = std::array<std::uint64_t, static_cast<std::size_t>(MaterializeInput::Count)>;
+constexpr double SlowMaterializeMs = 1.0;
+MaterializeInputHashes HashMaterializeInputs(const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request);
+
+class MaterializeLog {
+public:
+    struct Counts {
+        std::uint64_t calls = 0;
+        std::uint64_t slow = 0;
+        double slowMs = 0.0;
+        std::uint64_t firstSeen = 0;
+        std::uint64_t unchanged = 0;
+        std::array<std::uint64_t, static_cast<std::size_t>(MaterializeInput::Count)> changed{};
+        std::uint64_t slowestProgram = 0;
+        double slowestMs = 0.0;
+    };
+    explicit MaterializeLog(std::size_t programLimit);
+    void Note(std::uint64_t program, const MaterializeInputHashes& inputs, double ms);
+    Counts Take();
+    static std::string Line(const Counts& counts);
+
+private:
+    std::mutex mutex;
+    std::map<std::uint64_t, MaterializeInputHashes> last;
+    Counts counts;
+    std::size_t programLimit;
+};
+
+void NoteMaterialize(std::uint64_t program, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request, double ms);
 
 class SlidingWaitBudget {
 public:

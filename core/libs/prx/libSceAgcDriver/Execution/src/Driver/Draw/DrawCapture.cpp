@@ -90,7 +90,18 @@ PendingMaterializes& pendingMaterializes() {
 
 }
 
+std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeStage(const ShaderRecompiler::PreparedShaderInvocation& invocation, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, ShaderRecompiler::MemoryRegionView memory, std::uint64_t address);
+
 std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeInBackground(const ShaderRecompiler::PreparedShaderInvocation& invocation, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, ShaderRecompiler::MemoryRegionView memory, std::uint64_t address) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return MaterializeStage(invocation, capture, memory, address);
+    const auto started = std::chrono::steady_clock::now();
+    auto result = MaterializeStage(invocation, capture, memory, address);
+    NoteMaterialize(address, capture->snapshot, invocation.Request(), ElapsedMs(started));
+    return result;
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> MaterializeStage(const ShaderRecompiler::PreparedShaderInvocation& invocation, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, ShaderRecompiler::MemoryRegionView memory, std::uint64_t address) {
     const HostStall::Scope stall;
     if (!AsyncDrawCompile()) return invocation.Materialize(*capture);
     bool contended = false;

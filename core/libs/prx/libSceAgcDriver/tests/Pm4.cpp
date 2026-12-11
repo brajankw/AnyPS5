@@ -363,6 +363,46 @@ void testAheadPrebuildMismatches() {
     check(used() == usedStart + 4u, "a request ahead that kept no module was not compared with its dispatch");
 }
 
+void testMaterializeLog() {
+    using namespace AgcDriver::DriverDetail;
+    ShaderRecompiler::RecompileRequest request{};
+    ShaderRecompiler::ResourceSnapshot snapshot;
+    ShaderRecompiler::DescriptorValue image{};
+    image.dwordCount = 8u;
+    image.dwords = {0x1000u, 0x00500000u, 0x3fu, 0xfacu, 0u, 0u, 0u, 0u};
+    snapshot.images.push_back(image);
+    ShaderRecompiler::DescriptorValue buffer{};
+    buffer.dwordCount = 4u;
+    buffer.dwords = {0x2000u, 0x00100000u, 0x40u, 0x27facu};
+    snapshot.buffers.push_back(buffer);
+    snapshot.userData = {1u, 2u};
+    const auto index = [](MaterializeInput input) { return static_cast<std::size_t>(input); };
+    MaterializeLog log(2);
+    const auto first = HashMaterializeInputs(snapshot, request);
+    log.Note(0x100u, first, 5.0);
+    log.Note(0x100u, first, 0.01);
+    auto moved = snapshot;
+    moved.images[0].dwords[0] = 0x2000u;
+    moved.buffers[0].dwords[0] = 0x3000u;
+    log.Note(0x100u, HashMaterializeInputs(moved, request), 30.0);
+    auto resized = moved;
+    resized.images[0].dwords[2] = 0x7fu;
+    log.Note(0x100u, HashMaterializeInputs(resized, request), 40.0);
+    log.Note(0x100u, HashMaterializeInputs(resized, request), 2.0);
+    auto counts = log.Take();
+    check(counts.calls == 5u && counts.slow == 4u && counts.firstSeen == 1u && counts.unchanged == 1u, "the materialize log did not count slow stages, first captures and repeats apart");
+    check(counts.changed[index(MaterializeInput::ImageAddresses)] == 1u && counts.changed[index(MaterializeInput::BufferAddresses)] == 1u && counts.changed[index(MaterializeInput::ImageWords)] == 1u, "the materialize log did not tell image and buffer addresses from the other image words");
+    check(counts.changed[index(MaterializeInput::UserData)] == 0u && counts.changed[index(MaterializeInput::BufferWords)] == 0u && counts.changed[index(MaterializeInput::Samplers)] == 0u, "the materialize log counted inputs that did not change");
+    check(counts.slowestProgram == 0x100u && counts.slowestMs == 40.0 && counts.slowMs == 77.0, "the materialize log did not keep the slowest program and the slow time");
+    const auto line = MaterializeLog::Line(counts);
+    check(line.find("image addresses 1,") != std::string::npos && line.find("other image words 1,") != std::string::npos && line.find("none of these 1") != std::string::npos && line.find("0x100") != std::string::npos, (std::string("the materialize line does not name what the slow stages changed: ") + line).c_str());
+    check(log.Take().calls == 0u, "the materialize log kept its counts after they were taken");
+    log.Note(0x200u, first, 0.01);
+    log.Note(0x300u, first, 0.01);
+    log.Note(0x100u, first, 3.0);
+    check(log.Take().firstSeen == 1u, "the materialize log kept more programs than its limit");
+}
+
 void testComputeVariantLog() {
     using namespace AgcDriver::DriverDetail;
     const auto buffer = [](std::uint32_t index, std::uint32_t word) { return ComputeVariantInputId(ComputeVariantInputKind::Buffer, index, word); };
@@ -3824,6 +3864,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {
             testSkippedDispatchCounts();
             std::puts("PM4 skipped dispatch count test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "materialize-log") {
+            testMaterializeLog();
+            std::puts("PM4 materialize log test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "compute-variant-log") {
