@@ -193,7 +193,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         }
         if (stable && wanted && learned == nullptr) {
             if (linking != nullptr) ++entryCounters.learnLinked;
-            else if (!relocatableResult(*compiledResult)) ++entryCounters.learnTables;
+            else if (!relocatableResult(*compiledResult) && !dispatchTableRelocation()) ++entryCounters.learnTables;
             else ++entryCounters.learnNoWord;
         }
         const bool kept = stable && dispatchCache.contains(key);

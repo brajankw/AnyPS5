@@ -76,6 +76,9 @@ void Driver::verifyRelocatedHit(const ShaderSnapshot& snapshot, std::size_t code
         if (result->specialization[index].id != reused.specialization[index].id || result->specialization[index].value != reused.specialization[index].value) fail("the specialization");
     }
     if (result->pushConstants != reused.pushConstants) fail("the push data");
+    if (result->imageTableRanges != reused.imageTableRanges || result->imageTableReadRanges != reused.imageTableReadRanges || result->imageTableShader != reused.imageTableShader || result->imageTableFaults != reused.imageTableFaults) fail("the image tables it reads");
+    if (result->bindlessTables != reused.bindlessTables) fail("the bindless tables it registers");
+    if (result->imageTablePoison.size() != reused.imageTablePoison.size()) fail("the image table poison");
     if (result->bindings.size() != reused.bindings.size()) fail("the bindings");
     for (std::size_t b = 0; b < result->bindings.size(); ++b) {
         const auto& left = result->bindings[b];

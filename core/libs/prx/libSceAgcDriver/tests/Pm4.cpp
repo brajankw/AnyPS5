@@ -152,6 +152,20 @@ struct DriverTestAccess {
         while (!driver.dispatchCache.empty()) driver.eraseDispatchEntry(driver.dispatchCache.begin());
     }
 
+    static void LearnDispatch(const DispatchKeyInputs& inputs, std::uint64_t key, const std::shared_ptr<DispatchVariant>& variant) {
+        auto& driver = Driver::Get();
+        {
+            std::lock_guard lock(driver.dispatchCacheMutex);
+            std::shared_ptr<DispatchVariant> attached;
+            driver.storeDispatchVariant(key, variant, nullptr, attached);
+        }
+        driver.learnDispatchRelocation(inputs, key, *variant);
+    }
+
+    static std::shared_ptr<DispatchEntry> RelocatedDispatch(const DispatchKeyInputs& inputs) {
+        return Driver::Get().relocatedDispatchEntry(inputs);
+    }
+
     static bool EvictedBefore(std::uint64_t key) {
         auto& driver = Driver::Get();
         std::lock_guard lock(driver.dispatchCacheMutex);
@@ -664,6 +678,61 @@ void testPipelineMemory() {
     AgcDriver::DriverDetail::HostMemorySample sample;
     sample.pipelineMemory = text;
     check(AgcDriver::DriverDetail::HostMemoryLine(sample).find("; pipelines made in process: graphics 226 created") != std::string::npos, "the host memory line lacks the pipelines made in process");
+}
+
+void testDispatchRelocationShapes() {
+    using namespace AgcDriver::DriverDetail;
+    using Access = DriverTestAccess;
+    std::vector<std::uint32_t> storage(32768 + 16384);
+    const auto aligned = (reinterpret_cast<std::uintptr_t>(storage.data()) + 65535u) / 65536u * 65536u;
+    auto* memory = reinterpret_cast<std::uint32_t*>(aligned);
+    const auto base = static_cast<std::uint64_t>(aligned);
+    constexpr std::size_t Words = 16;
+    constexpr std::size_t First = 0, Moved = 1024, Other = 2048;
+    for (std::size_t word = 0; word < Words; ++word) {
+        memory[First + word] = static_cast<std::uint32_t>(0x51000000u + word);
+        memory[Moved + word] = static_cast<std::uint32_t>(0x51000000u + word);
+        memory[Other + word] = static_cast<std::uint32_t>(0x62000000u + word);
+    }
+    const auto at = [&](std::size_t word) { return base + word * sizeof(std::uint32_t); };
+    const auto low = [&](std::size_t word) { return static_cast<std::uint32_t>(at(word)); };
+    constexpr std::uint32_t Constant = 0x40u;
+    AgcDriver::Registers registers;
+    const auto variant = [&](std::array<std::uint32_t, 2> user, std::size_t read, std::int8_t pointer) {
+        auto made = std::make_shared<DispatchVariant>();
+        made->compiled = std::make_shared<ShaderRecompiler::RecompileResult>();
+        made->runs.emplace_back(at(read), at(read + Words));
+        made->words.assign(memory + read, memory + read + Words);
+        made->runBases.push_back(pointer);
+        made->relocatableWords = std::uint64_t{1} << static_cast<unsigned>(pointer);
+        made->userWords.assign(user.begin(), user.end());
+        return made;
+    };
+    const auto inputs = [&](const std::array<std::uint32_t, 2>& user) {
+        DispatchKeyInputs made;
+        made.address = 0x7100u;
+        made.userData = std::span<const std::uint32_t>(user);
+        made.shader = &registers;
+        made.registeredShader = 0x7200u;
+        return made;
+    };
+    const std::array<std::uint32_t, 2> firstUser{low(First), Constant};
+    const std::array<std::uint32_t, 2> otherUser{Constant, low(Other)};
+    const std::array<std::uint32_t, 2> movedUser{low(Moved), Constant};
+    Access::ClearDispatch();
+    const auto before = Driver::Get().DispatchCacheCounters();
+    Access::LearnDispatch(inputs(firstUser), 8001, variant(firstUser, First, 0));
+    Access::LearnDispatch(inputs(otherUser), 8002, variant(otherUser, Other, 1));
+    const auto relocated = Access::RelocatedDispatch(inputs(movedUser));
+    const auto after = Driver::Get().DispatchCacheCounters();
+    std::printf("dispatch relocation shapes: %llu learned, %llu tried, %llu found, %llu found through an older shape\n", static_cast<unsigned long long>(after.relocationLearned - before.relocationLearned), static_cast<unsigned long long>(after.relocationTried - before.relocationTried), static_cast<unsigned long long>(after.relocationFound - before.relocationFound), static_cast<unsigned long long>(after.foundByLaterShape - before.foundByLaterShape));
+    check(after.relocationLearned - before.relocationLearned == 2, "the two dispatches of one program did not each learn a shape");
+    check(relocated != nullptr && relocated->variants.size() == 1, "a dispatch whose pointer moved found no entry once another dispatch of the program learned a shape through another word");
+    check(relocated->variants.front()->runs.front() == std::make_pair(at(Moved), at(Moved + Words)), "the relocated variant does not read the moved words");
+    check(after.foundByLaterShape - before.foundByLaterShape == 1, "the entry was not found through the shape learned first");
+    memory[Moved + 3] ^= 1u;
+    check(Access::RelocatedDispatch(inputs(movedUser)) == nullptr, "a dispatch whose moved pointer reads other words found an entry");
+    Access::ClearDispatch();
 }
 
 void testDispatchCacheSharedPages() {
@@ -4532,6 +4601,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "draw-cache-shared-pages") {
             testDrawCacheSharedPages();
             std::puts("PM4 draw cache shared pages test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "dispatch-relocation-shapes") {
+            testDispatchRelocationShapes();
+            std::puts("PM4 dispatch relocation shapes test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "dispatch-cache-shared-pages") {

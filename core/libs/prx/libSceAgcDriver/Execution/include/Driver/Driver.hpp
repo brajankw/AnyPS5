@@ -367,6 +367,9 @@ private:
     static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, const DrawRelocation* relocation = nullptr, bool* readable = nullptr);
     static bool dispatchRelocationEnabled();
     static bool verifyDispatchRelocation();
+    static bool dispatchTableRelocation();
+    static std::size_t dispatchRelocationShapes();
+    bool tablesStayPut(const DispatchVariant& variant, std::span<const UserWordMove> moves, std::span<const std::uint32_t> userData);
     static std::uint64_t dispatchAliasKey(const DispatchKeyInputs& inputs, const DrawRelocation& relocation, bool& readable);
     static std::uint64_t dispatchIdentity(const DispatchKeyInputs& inputs);
     static void tagDispatchRelocation(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::ResourceCapture& capture, std::span<const std::uint32_t> userData, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied);
@@ -606,7 +609,7 @@ private:
     std::list<std::uint64_t> drawOrder;
     std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> drawRelocations;
     std::unordered_map<std::uint64_t, std::uint64_t> drawAliases;
-    std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> dispatchRelocations;
+    std::unordered_map<std::uint64_t, std::vector<std::shared_ptr<const DrawRelocation>>> dispatchRelocations;
     std::unordered_map<std::uint64_t, std::uint64_t> dispatchAliases;
     DrawRelocationPending drawRelocationPending;
     std::unordered_map<std::uint64_t, DrawRelocationTrial> drawRelocationTrials;

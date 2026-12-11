@@ -29,7 +29,95 @@ namespace {
 
 constexpr std::size_t MaxDispatchAliases = 16384;
 constexpr std::size_t MaxRelocationReadWords = 1024;
+constexpr std::size_t MaxDispatchShapes = 4;
 
+std::uint64_t MovedBase(std::uint32_t word) {
+    return word & ~std::uint32_t{3};
+}
+
+}
+
+bool Driver::dispatchTableRelocation() {
+    static const bool enabled = std::getenv("APS5_NO_DISPATCH_TABLE_RELOCATION") == nullptr;
+    return enabled;
+}
+
+std::size_t Driver::dispatchRelocationShapes() {
+    static const std::size_t shapes = std::getenv("APS5_NO_DISPATCH_RELOCATION_SHAPES") == nullptr ? MaxDispatchShapes : std::size_t{1};
+    return shapes;
+}
+
+bool Driver::tablesStayPut(const DispatchVariant& variant, std::span<const UserWordMove> moves, std::span<const std::uint32_t> userData) {
+    const auto& compiled = *variant.compiled;
+    if (relocatableResult(compiled)) return true;
+    if (!dispatchTableRelocation() || variant.runBases.size() != variant.runs.size()) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> moved;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    for (std::size_t run = 0; run < variant.runs.size(); ++run) {
+        const auto [begin, end] = variant.runs[run];
+        const auto move = std::ranges::find_if(moves, [&](const UserWordMove& candidate) { return variant.runBases[run] == static_cast<std::int8_t>(candidate.index); });
+        if (move == moves.end()) {
+            kept.emplace_back(begin, end);
+            continue;
+        }
+        const auto delta = MovedBase(move->to) - MovedBase(move->from);
+        moved.emplace_back(begin, end);
+        moved.emplace_back(begin + delta, end + delta);
+    }
+    std::ranges::sort(kept);
+    const auto overlapsMoved = [&](std::uint64_t begin, std::uint64_t end) {
+        return std::ranges::any_of(moved, [&](const auto& span) { return begin < span.second && span.first < end; });
+    };
+    const auto coveredInPlace = [&](std::uint64_t begin, std::uint64_t end) {
+        auto cursor = begin;
+        for (const auto& [first, past] : kept) {
+            if (first > cursor) break;
+            if (past > cursor) cursor = past;
+            if (cursor >= end) return true;
+        }
+        return cursor >= end;
+    };
+    std::vector<ShaderRecompiler::MemoryRegion> regions;
+    appendEntryRegions(variant, regions);
+    const auto decodedFromKept = [&](std::uint64_t base) {
+        const auto low = static_cast<std::uint32_t>(base);
+        const auto high = static_cast<std::uint32_t>(base >> 32u);
+        for (const auto& region : regions) {
+            const auto end = region.guestAddress + region.bytes.size();
+            const bool tableMemory = std::ranges::any_of(compiled.imageTableRanges, [&](const auto& range) { return range.second > sizeof(std::uint32_t) && region.guestAddress < range.first + range.second && range.first < end; });
+            if (tableMemory) continue;
+            const auto count = region.bytes.size() / sizeof(std::uint32_t);
+            for (std::size_t word = 0; word + 1 < count; ++word) {
+                std::uint32_t first = 0, second = 0;
+                std::memcpy(&first, region.bytes.data() + word * sizeof(std::uint32_t), sizeof(first));
+                if (first != low) continue;
+                std::memcpy(&second, region.bytes.data() + (word + 1) * sizeof(std::uint32_t), sizeof(second));
+                if (second == high || (second & 0xffffu) == (high & 0xffffu)) return true;
+            }
+        }
+        for (std::size_t index = 0; index + 1 < userData.size(); ++index) {
+            const bool movedWord = std::ranges::any_of(moves, [&](const UserWordMove& move) { return move.index == index || move.index == index + 1; });
+            if (!movedWord && userData[index] == low && userData[index + 1] == high) return true;
+        }
+        return false;
+    };
+    for (const auto& [begin, bytes] : compiled.imageTableRanges) {
+        if (overlapsMoved(begin, begin + bytes)) return false;
+        if (bytes > sizeof(std::uint32_t) && !decodedFromKept(begin)) return false;
+        if (bytes == sizeof(std::uint32_t) && !coveredInPlace(begin, begin + bytes)) return false;
+    }
+    for (const auto& reads : compiled.imageTableReadRanges) {
+        for (const auto& [begin, bytes] : reads) {
+            if (overlapsMoved(begin, begin + bytes) || !coveredInPlace(begin, begin + bytes)) return false;
+        }
+    }
+    for (const auto& table : compiled.bindlessTables) {
+        const auto end = table.base + static_cast<std::uint64_t>(table.records) * table.stride;
+        if (overlapsMoved(table.base, end)) return false;
+        const bool inside = std::ranges::any_of(compiled.imageTableRanges, [&](const auto& range) { return range.second > sizeof(std::uint32_t) && table.base >= range.first && end <= range.first + range.second; });
+        if (!inside) return false;
+    }
+    return true;
 }
 
 std::size_t Driver::DispatchRelocationReadWords() {
@@ -60,7 +148,7 @@ bool Driver::relocatableResult(const ShaderRecompiler::RecompileResult& compiled
 
 void Driver::tagDispatchRelocation(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::ResourceCapture& capture, std::span<const std::uint32_t> userData, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied) {
     const auto& compiled = *variant.compiled;
-    const bool eligible = dispatchRelocationEnabled() && relocatableResult(compiled);
+    const bool eligible = dispatchRelocationEnabled() && (relocatableResult(compiled) || dispatchTableRelocation());
     tagVariantRuns(variant, regions, capture.userDataUse, eligible, 0, supplied);
     const auto& forwarded = compiled.shaderDataUserWords;
     const auto forwardedFrom = [&](std::size_t slot, std::uint32_t index) { return slot < forwarded.size() && forwarded[slot] == index; };
@@ -113,8 +201,13 @@ void Driver::learnDispatchRelocation(const DispatchKeyInputs& inputs, std::uint6
     }
     auto& held = dispatchRelocations[dispatchIdentity(inputs)];
     const auto sameWord = [](const RelocatableUserWord& left, const RelocatableUserWord& right) { return left.reg == right.reg && left.high == right.high && left.value == right.value && left.reads == right.reads; };
-    if (held != nullptr && !std::equal(held->words.begin(), held->words.end(), shape->words.begin(), shape->words.end(), sameWord)) ++entryCounters.learnReplaced;
-    held = std::move(shape);
+    const auto same = std::ranges::find_if(held, [&](const std::shared_ptr<const DrawRelocation>& kept) { return std::equal(kept->words.begin(), kept->words.end(), shape->words.begin(), shape->words.end(), sameWord); });
+    if (same != held.end()) held.erase(same);
+    held.insert(held.begin(), std::move(shape));
+    if (held.size() > dispatchRelocationShapes()) {
+        held.pop_back();
+        ++entryCounters.learnReplaced;
+    }
     if (dispatchAliases.size() >= MaxDispatchAliases) {
         dispatchAliases.clear();
         ++entryCounters.aliasesCleared;
@@ -124,33 +217,46 @@ void Driver::learnDispatchRelocation(const DispatchKeyInputs& inputs, std::uint6
 }
 
 std::shared_ptr<DispatchEntry> Driver::relocatedDispatchEntry(const DispatchKeyInputs& inputs) {
-    std::shared_ptr<const DrawRelocation> shape;
+    std::vector<std::shared_ptr<const DrawRelocation>> shapes;
     {
         std::lock_guard cacheLock(dispatchCacheMutex);
         const auto found = dispatchRelocations.find(dispatchIdentity(inputs));
-        if (found == dispatchRelocations.end()) {
+        if (found == dispatchRelocations.end() || found->second.empty()) {
             ++entryCounters.relocationUnlearned;
             return nullptr;
         }
-        shape = found->second;
+        shapes = found->second;
         ++entryCounters.relocationTried;
     }
-    bool readable = true;
-    const auto alias = dispatchAliasKey(inputs, *shape, readable);
+    std::vector<std::pair<std::uint64_t, bool>> aliases;
+    aliases.reserve(shapes.size());
+    for (const auto& shape : shapes) {
+        bool readable = true;
+        const auto alias = dispatchAliasKey(inputs, *shape, readable);
+        aliases.emplace_back(alias, readable);
+    }
     std::lock_guard cacheLock(dispatchCacheMutex);
-    if (!readable) {
-        ++entryCounters.relocationUnreadable;
-        return nullptr;
+    entryCounters.shapesTried += aliases.size();
+    std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator donor = dispatchCache.end();
+    bool readable = false, aliased = false, gone = false;
+    for (std::size_t index = 0; index < aliases.size() && donor == dispatchCache.end(); ++index) {
+        if (!aliases[index].second) continue;
+        readable = true;
+        const auto known = dispatchAliases.find(aliases[index].first);
+        if (known == dispatchAliases.end()) continue;
+        aliased = true;
+        donor = dispatchCache.find(known->second);
+        if (donor == dispatchCache.end()) {
+            gone = true;
+            dispatchAliases.erase(known);
+            continue;
+        }
+        if (index != 0) ++entryCounters.foundByLaterShape;
     }
-    const auto aliased = dispatchAliases.find(alias);
-    if (aliased == dispatchAliases.end()) {
-        ++entryCounters.relocationNoAlias;
-        return nullptr;
-    }
-    const auto donor = dispatchCache.find(aliased->second);
     if (donor == dispatchCache.end()) {
-        ++entryCounters.relocationDonorGone;
-        dispatchAliases.erase(aliased);
+        if (!readable) ++entryCounters.relocationUnreadable;
+        else if (gone) ++entryCounters.relocationDonorGone;
+        else if (!aliased) ++entryCounters.relocationNoAlias;
         return nullptr;
     }
     ++entryCounters.relocationFound;
@@ -172,6 +278,14 @@ std::shared_ptr<DispatchEntry> Driver::relocatedDispatchEntry(const DispatchKeyI
         if (!allowed || moves.empty()) {
             ++entryCounters.relocationRefused;
             continue;
+        }
+        if (!relocatableResult(*variant->compiled)) {
+            if (!tablesStayPut(*variant, moves, inputs.userData)) {
+                ++entryCounters.tablesRefused;
+                ++entryCounters.relocationRefused;
+                continue;
+            }
+            ++entryCounters.tablesProven;
         }
         auto copy = relocatedVariant(variant, moves);
         copy->registeredViews = variant->registeredViews;

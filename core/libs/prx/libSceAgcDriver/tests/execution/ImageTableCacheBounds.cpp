@@ -266,6 +266,66 @@ void SrtMovingPerDispatch(const GuestBlock& block) {
     Require(most <= Driver::DispatchCacheBytes(), "image table cache bounds: dispatches reading a 2 MiB table through " + std::to_string(SrtSlots) + " SRTs kept " + std::to_string(most >> 20u) + " MiB of captured words in the dispatch cache, over its budget of " + std::to_string(Driver::DispatchCacheBytes() >> 20u) + " MiB");
 }
 
+void TableRelocation(const GuestBlock& block) {
+    using AgcDriver::DriverDetail::Driver;
+    const bool enabled = std::getenv("APS5_NO_DISPATCH_TABLE_RELOCATION") == nullptr && std::getenv("APS5_NO_DISPATCH_RELOCATION") == nullptr;
+    const bool verify = std::getenv("APS5_VERIFY_DISPATCH_RELOCATION") != nullptr;
+    constexpr std::size_t OutputBytes = 256;
+    auto* output = block.Bytes(OutputOffset);
+    const auto run = [&](std::size_t slot) {
+        std::memset(output, 0, OutputBytes);
+        Dispatch(block, slot);
+        AgcDriver::GuestMemory::FlushGpuWrites(block.At(OutputOffset), OutputBytes);
+        return std::vector<std::uint8_t>(output, output + OutputBytes);
+    };
+    const auto describe = [](const AgcDriver::DriverDetail::EntryCounters& counters) {
+        return std::to_string(counters.lookups) + " lookups, " + std::to_string(counters.absent) + " without an entry, " + std::to_string(counters.relocationLearned) + " learned, " + std::to_string(counters.relocationTried) + " tried, " + std::to_string(counters.relocationFound) + " found by content, " + std::to_string(counters.relocationHits) + " relocated hits, " + std::to_string(counters.tablesProven) + " proven to read the same tables, " + std::to_string(counters.tablesRefused) + " refused for their tables, " + std::to_string(counters.relocationVerified) + " verified; learning refused: " + std::to_string(counters.learnTables) + " tables, " + std::to_string(counters.learnNoWord) + " no movable word, " + std::to_string(counters.learnTooManyReads) + " too many words, " + std::to_string(counters.learnUnreadable) + " unreadable, " + std::to_string(counters.learnLinked) + " linked; " + std::to_string(counters.uncachedStaged + counters.uncachedPoisoned) + " not stored";
+    };
+    const auto since = [](const AgcDriver::DriverDetail::EntryCounters& before, const AgcDriver::DriverDetail::EntryCounters& after) {
+        auto delta = after;
+        delta.lookups -= before.lookups;
+        delta.absent -= before.absent;
+        delta.relocationLearned -= before.relocationLearned;
+        delta.relocationTried -= before.relocationTried;
+        delta.relocationFound -= before.relocationFound;
+        delta.relocationHits -= before.relocationHits;
+        delta.tablesProven -= before.tablesProven;
+        delta.tablesRefused -= before.tablesRefused;
+        delta.relocationVerified -= before.relocationVerified;
+        delta.learnTables -= before.learnTables;
+        delta.learnNoWord -= before.learnNoWord;
+        delta.learnTooManyReads -= before.learnTooManyReads;
+        delta.learnUnreadable -= before.learnUnreadable;
+        delta.learnLinked -= before.learnLinked;
+        delta.uncachedStaged -= before.uncachedStaged;
+        delta.uncachedPoisoned -= before.uncachedPoisoned;
+        return delta;
+    };
+    for (std::uint32_t record = 0; record < 1024u; ++record) SetRecord(block, record, Aliases * (1u + record % 15u));
+    auto before = Driver::Get().DispatchCacheCounters();
+    const auto expected = run(1);
+    Require(std::ranges::any_of(expected, [](std::uint8_t byte) { return byte != 0u; }), "image table relocation: the first dispatch through the table wrote nothing");
+    constexpr std::size_t Moved = 4;
+    for (std::size_t slot = 2; slot <= Moved + 1; ++slot) Require(run(slot) == expected, "image table relocation: a dispatch through the SRT moved to slot " + std::to_string(slot) + " wrote other values than through slot 1");
+    auto counts = since(before, Driver::Get().DispatchCacheCounters());
+    if (enabled) {
+        Require(counts.relocationHits == Moved && counts.tablesProven == Moved, "image table relocation: dispatches whose SRT moved to a copy with the same table did not reuse the entry: " + describe(counts));
+        Require(counts.relocationVerified == (verify ? Moved : 0u), "image table relocation: the relocated hits were not built again and compared under APS5_VERIFY_DISPATCH_RELOCATION: " + describe(counts));
+    } else {
+        Require(counts.relocationHits == 0, "image table relocation: with table relocation switched off a dispatch through a moved SRT reused an entry: " + describe(counts));
+    }
+    constexpr std::size_t Shifted = Moved + 2;
+    auto* srt = reinterpret_cast<std::uint32_t*>(block.Bytes(SrtOffset + Shifted * SrtBytes));
+    const auto heap = V(block.At(HeapOffset + Stride), Stride, Records - 1u);
+    std::copy(heap.begin(), heap.end(), srt);
+    before = Driver::Get().DispatchCacheCounters();
+    const auto shifted = run(Shifted);
+    counts = since(before, Driver::Get().DispatchCacheCounters());
+    Require(counts.relocationHits == 0, "image table relocation: a dispatch whose moved SRT names another table reused the entry: " + describe(counts));
+    Require(shifted != expected, "image table relocation: a dispatch through a table shifted by one record wrote what the first table holds");
+    std::printf("image table relocation (%s%s): %s\n", enabled ? "on" : "off", verify ? ", verified" : "", describe(since({}, Driver::Get().DispatchCacheCounters())).c_str());
+}
+
 void Draw(const GuestBlock& block, std::size_t key) {
     const auto color = block.At(OutputOffset);
     const auto vertex = block.At(VertexOffset);
@@ -585,6 +645,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--vouched-lookups") {
             VouchedLookups(block);
             AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--table-relocation") {
+            TableRelocation(block);
+            AgcDriverShutdown_nid_postfix();
+            std::puts("image table relocation test passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--queued-draws") {
