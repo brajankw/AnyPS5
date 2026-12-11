@@ -268,10 +268,10 @@ bool Driver::drawEntriesThisDraw(std::uint64_t identity, bool learned) {
     return backoff.use(drawCacheUseful().load(std::memory_order_relaxed), identity == 0 ? 0 : identity | 1u);
 }
 
-bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
+bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape, bool firstSight) {
     std::lock_guard cacheLock(drawCacheMutex);
     if (drawCache.contains(key)) return true;
-    if (const auto& early = drawRelocationPending; drawEarlyAlias() && early.key == key && early.identity != 0 && early.recipe != nullptr) {
+    if (const auto& early = drawRelocationPending; firstSight && drawEarlyAlias() && early.key == key && early.identity != 0 && early.recipe != nullptr) {
         const auto trial = drawRelocationTrials.find(early.identity);
         if (const auto learned = drawRelocations.find(early.identity); learned != drawRelocations.end() && !learned->second->words.empty() && (trial == drawRelocationTrials.end() || trial->second.idle == 0)) {
             ++drawRelocationCounters.admittedFirstSight;

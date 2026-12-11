@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #endif
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -262,7 +263,9 @@ void MovedFetchTablesRelocate() {
     const auto start = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     AgcDriver::DriverDetail::DrawEntryCounters counters{};
     for (std::size_t i = 0; i < 4; ++i) counters = draw(i % 2 == 0 ? evenTables : oddTables);
-    Expect(counters.inserts == start.inserts + 2, "the teaching draws made " + std::to_string(counters.inserts - start.inserts) + " inserts, expected 2");
+    const bool early = std::getenv("APS5_NO_DRAW_EARLY_ALIAS") == nullptr;
+    const std::uint64_t teachingInserts = early ? 1u : 2u;
+    Expect(counters.inserts == start.inserts + teachingInserts, "the teaching draws made " + std::to_string(counters.inserts - start.inserts) + " inserts, expected " + std::to_string(teachingInserts));
     const auto reference = ReadFetchOutput(output);
     Expect(std::any_of(reference.begin(), reference.end(), [](std::uint32_t word) { return word != Unwritten; }), "the fresh draw wrote no fetched output at all");
     const auto beforeEven = counters;

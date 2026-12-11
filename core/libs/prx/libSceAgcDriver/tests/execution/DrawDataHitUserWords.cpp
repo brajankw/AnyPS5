@@ -132,7 +132,7 @@ AgcDriver::DriverDetail::DrawEntryCounters Submit(std::vector<std::uint32_t> com
 }
 
 std::string Counts(const AgcDriver::DriverDetail::DrawEntryCounters& counters) {
-    return std::to_string(counters.lookups) + " lookups, " + std::to_string(counters.dataHits) + " data-only hits, stages " + std::to_string(counters.dataStagesReused) + " reused / " + std::to_string(counters.dataStagesCompiled) + " compiled / " + std::to_string(counters.dataVerified) + " verified";
+    return std::to_string(counters.lookups) + " lookups, " + std::to_string(counters.hits) + " hits, " + std::to_string(counters.inserts) + " inserts, " + std::to_string(counters.dataHits) + " data-only hits, stages " + std::to_string(counters.dataStagesReused) + " reused / " + std::to_string(counters.dataStagesCompiled) + " compiled / " + std::to_string(counters.dataVerified) + " verified";
 }
 
 void UnreadUserWordsKeepTheStage(bool verify) {
@@ -183,6 +183,7 @@ void UnreadUserWordsKeepTheStage(bool verify) {
     if (!verify) Require(counters.dataStagesReused - moved.dataStagesReused == 1, "a draw that changed only the pixel stage's descriptor pointer did not reuse the vertex stage: " + Counts(counters));
 
     const bool refresh = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
+    const bool early = std::getenv("APS5_NO_DRAW_EARLY_ALIAS") == nullptr && std::getenv("APS5_NO_DRAW_RELOCATION") == nullptr;
     for (const std::uint32_t unread : {0x33u, 0x44u}) {
         commands.clear();
         PixelUserData(commands, second, unread);
@@ -192,9 +193,9 @@ void UnreadUserWordsKeepTheStage(bool verify) {
         Require(counters.dataHits == last.dataHits + 1 && counters.inserts == last.inserts, "a draw at the moved pointer with a new unread word: " + Counts(counters));
         if (verify) continue;
         const auto compiled = counters.dataStagesCompiled - last.dataStagesCompiled;
-        const bool expectReuse = refresh && unread == 0x44u;
-        Require(compiled == (expectReuse ? 0u : 1u), std::string(expectReuse ? "after a refresh, the draw at the moved pointer compiled its pixel stage again: " : "the draw at the moved pointer did not compile its pixel stage: ") + Counts(counters));
-        Require(counters.shapeUpdates - last.shapeUpdates == (refresh && unread == 0x33u ? 1u : 0u), "shape refreshes: " + std::to_string(counters.shapeUpdates - last.shapeUpdates) + " (" + Counts(counters) + ")");
+        const bool expectReuse = early || (refresh && unread == 0x44u);
+        Require(compiled == (expectReuse ? 0u : 1u), std::string(early ? "the draw at the moved pointer did not reuse the pixel stage the first draw there filed: " : expectReuse ? "after a refresh, the draw at the moved pointer compiled its pixel stage again: " : "the draw at the moved pointer did not compile its pixel stage: ") + Counts(counters));
+        Require(counters.shapeUpdates - last.shapeUpdates == (!early && refresh && unread == 0x33u ? 1u : 0u), "shape refreshes: " + std::to_string(counters.shapeUpdates - last.shapeUpdates) + " (" + Counts(counters) + ")");
     }
 }
 
@@ -256,6 +257,10 @@ void DirectBufferBaseMovesWithItsPayload() {
     const auto moved = draw(second, false);
     const auto after = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     Require(moved > repeated, "a draw whose descriptor base and payload both moved read the old payload: " + std::to_string(repeated) + " then " + std::to_string(moved) + " (" + Counts(after) + ", before: " + Counts(before) + ")");
+    if (std::getenv("APS5_NO_DRAW_EARLY_ALIAS") == nullptr && std::getenv("APS5_NO_DRAW_RELOCATION") == nullptr) {
+        Require(after.hits == before.hits + 1 && after.dataHits == before.dataHits && after.inserts == before.inserts, "a draw whose descriptor base and payload moved together was not served by relocating the entry of the draw before (" + Counts(after) + ", before: " + Counts(before) + ")");
+        return;
+    }
     Require(after.dataHits == before.dataHits + 1, "a draw whose descriptor base and payload moved was not a data-only hit (" + Counts(after) + ", before: " + Counts(before) + ")");
     Require(after.dataStagesCompiled - before.dataStagesCompiled >= 1, "a draw whose descriptor base moved reused the pixel stage built for the old base: the rebuild this test documents is gone, flip it to a reuse check (" + Counts(after) + ", before: " + Counts(before) + ")");
 }

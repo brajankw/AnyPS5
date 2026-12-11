@@ -3,6 +3,7 @@
 #include "../MeshGeometryFixture.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -119,7 +120,8 @@ void MovedDescriptorTableHitsTheCache() {
     const auto front = static_cast<std::size_t>(DrawMiss::FrontDiffering);
     AgcDriver::DriverDetail::DrawEntryCounters counters{};
     for (std::size_t i = 0; i < 4; ++i) counters = Draw(Descriptors[i]);
-    Require(counters.lookups == 4 && counters.hits == 0, "the draws that teach the moved table made " + std::to_string(counters.hits) + " hits in " + std::to_string(counters.lookups) + " lookups, expected 0 in 4");
+    const std::uint64_t teachingHits = std::getenv("APS5_NO_DRAW_EARLY_ALIAS") == nullptr ? 2u : 0u;
+    Require(counters.lookups == 4 && counters.hits == teachingHits, "the draws that teach the moved table made " + std::to_string(counters.hits) + " hits in " + std::to_string(counters.lookups) + " lookups, expected " + std::to_string(teachingHits) + " in 4");
     const auto learned = counters;
     for (std::size_t i = 4; i < Descriptors.size(); ++i) counters = Draw(Descriptors[i]);
     Require(counters.misses[front] == learned.misses[front], "a relocated mesh stage was refused as a differing front stage (" + std::to_string(counters.misses[front] - learned.misses[front]) + " times)");
