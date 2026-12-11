@@ -128,8 +128,8 @@ HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
 
-enum class ImportRelease : std::uint8_t { Replaced, Budget, Unregistered, Unmapped, Label };
-inline constexpr std::size_t ImportReleaseCount = 5;
+enum class ImportRelease : std::uint8_t { Replaced, Budget, Unregistered, Unmapped, Label, Idle };
+inline constexpr std::size_t ImportReleaseCount = 6;
 
 struct HostImportTally {
     std::uint64_t imports = 0;
@@ -156,6 +156,7 @@ struct HostImportCensus {
 const char* ImportReleaseName(ImportRelease reason);
 HostImportCensus TakeHostImportCensus(std::chrono::steady_clock::duration recent = std::chrono::seconds(10), std::chrono::steady_clock::duration older = std::chrono::minutes(1));
 std::string FormatHostImportCensus(const HostImportCensus& now, const HostImportCensus& before);
+void SetHostImportIdle(std::chrono::steady_clock::duration idle);
 
 struct HostImportUse {
     bool measured = false;

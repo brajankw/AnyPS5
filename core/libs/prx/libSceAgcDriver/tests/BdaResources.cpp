@@ -5981,6 +5981,11 @@ struct IdleImportBlocks {
         return HostImportSerial(importing, at[index], 16, false);
     }
 
+    bool LookUnderGpuLock(std::size_t index) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return HostImportFor(importing, at[index], 16) != nullptr;
+    }
+
     bool Covers(std::size_t index) const {
         return HostImportCovers(importing, at[index], 16);
     }
@@ -6014,6 +6019,41 @@ void RunHostImportCensusTests(const Context& context) {
     const auto after = TakeHostImportCensus();
     Require(after.releasedFor[static_cast<std::size_t>(ImportRelease::Unmapped)].imports == unmapped + 1 && after.released.imports == released.imports + 1 && after.released.bytes == released.bytes + IdleImportBlocks::Bytes, "the census did not count the import released when its range was removed as one release for unmapping");
     std::cout << "the host import census counts live imports by requester and last use, and releases by reason\n";
+}
+
+void RunHostImportIdleTests(const Context& context) {
+    IdleImportBlocks fixture(context);
+    const auto first = fixture.Use(0);
+    Require(first != 0 && fixture.Use(1) != 0, "the idle release fixture did not import its ranges");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    std::this_thread::sleep_for(IdlePause);
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0 && fixture.LookUnderGpuLock(1), "the idle release fixture lost the import in use");
+    Require(fixture.Covers(0) && HostImportSerial(fixture.importing, fixture.at[0], 16, false) == first, "an import was released while no idle time was set");
+    const auto idleBefore = releasedFor(ImportRelease::Idle);
+    SetHostImportIdle(std::chrono::milliseconds(50));
+    const auto proof = HostImportsIdentity(fixture.importing);
+    const auto live = HostImportLiveBytes();
+    Require(fixture.LookUnderGpuLock(1), "the import in use was not found at the idle sweep");
+    Require(!fixture.Covers(0) && fixture.Covers(1), "an import unused for longer than the idle time was kept, or the import in use was released");
+    Require(HostImportLiveBytes() == live - IdleImportBlocks::Bytes && releasedFor(ImportRelease::Idle) == idleBefore + 1, "the idle release did not count the released import and its bytes");
+    Require(!HostImportsUnchanged(fixture.importing, proof), "an idle release left a proof of the earlier imports valid");
+    Require(fixture.Use(2) != 0, "the import used in this frame was not made");
+    std::this_thread::sleep_for(IdlePause);
+    static_cast<void>(TakeHostImportCensus());
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.Use(1) != 0 && fixture.LookUnderGpuLock(1) && fixture.Covers(2), "an import used in this frame was released for its idle time");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0, "the import in use was lost at a frame end");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.LookUnderGpuLock(1) && !fixture.Covers(2), "an import idle for two frames and the idle time was kept");
+    const auto again = fixture.Use(0);
+    Require(again != 0 && again != first && fixture.Covers(0), "a released range used again was not imported again");
+    SetHostImportIdle(std::chrono::steady_clock::duration::zero());
+    std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {

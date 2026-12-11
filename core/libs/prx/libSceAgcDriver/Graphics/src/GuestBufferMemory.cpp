@@ -517,6 +517,7 @@ struct HostImports {
     std::size_t recentSize = 0;
     std::size_t recentNext = 0;
     std::deque<UseMark> useMarks;
+    std::chrono::steady_clock::time_point idleSweptAt{};
     HostImportTally released;
     std::array<HostImportTally, ImportReleaseCount> releasedFor{};
 };
@@ -2175,9 +2176,19 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
 }
 
 constexpr std::size_t UseMarkLimit = 1024;
+std::atomic<std::chrono::steady_clock::rep> idleOverride{0};
+
+std::chrono::steady_clock::duration importIdle() {
+    if (const auto set = idleOverride.load(std::memory_order_relaxed); set != 0) return std::chrono::steady_clock::duration(set);
+    static const auto configured = [] {
+        const char* value = std::getenv("APS5_HOST_IMPORT_IDLE_MS");
+        return std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(value != nullptr ? std::strtoull(value, nullptr, 10) : 0u));
+    }();
+    return configured;
+}
 
 void markUses(HostImports& state, std::chrono::steady_clock::time_point now) {
-    const auto keep = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::minutes(1) + std::chrono::seconds(1));
+    const auto keep = std::max<std::chrono::steady_clock::duration>(std::chrono::minutes(1), importIdle()) + std::chrono::seconds(1);
     const auto every = std::max<std::chrono::steady_clock::duration>(std::chrono::milliseconds(1), keep / UseMarkLimit);
     if (!state.useMarks.empty() && now - state.useMarks.back().at < every) return;
     state.useMarks.push_back({now, state.useCounter});
@@ -2191,6 +2202,34 @@ std::uint64_t usedBy(const HostImports& state, std::chrono::steady_clock::time_p
         counter = mark.counter;
     }
     return counter;
+}
+
+bool idleSweepDue(HostImports& state) {
+    const auto idle = importIdle();
+    if (idle <= std::chrono::steady_clock::duration::zero() || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    markUses(state, now);
+    return now - state.idleSweptAt >= std::clamp<std::chrono::steady_clock::duration>(idle / 4, std::chrono::milliseconds(1), std::chrono::seconds(1));
+}
+
+void retireIdleImports(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
+    const auto now = std::chrono::steady_clock::now();
+    state.idleSweptAt = now;
+    const auto cutoff = usedBy(state, now - importIdle());
+    if (cutoff == 0) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    for (auto it = state.imports.begin(); it != state.imports.end();) {
+        const auto& entry = it->second;
+        if (entry.label || (entry.base < end && begin < entry.base + entry.bytes) || effectiveUse(state, entry) > cutoff || !evictable(state, entry)) {
+            ++it;
+            continue;
+        }
+        const auto next = std::next(it);
+        noteRetiredUnwatched(unwatched, entry, lease);
+        retireImport(context.device, state, it, lease, ImportRelease::Idle);
+        it = next;
+    }
+    rewatchRetired(state, std::move(unwatched));
 }
 
 std::uint64_t queryPhysicalMemoryBytes() {
@@ -5324,6 +5363,9 @@ void NoteHostImportFrame() {
     markUses(state, std::chrono::steady_clock::now());
 }
 
+void SetHostImportIdle(std::chrono::steady_clock::duration idle) {
+    idleOverride.store(idle.count(), std::memory_order_relaxed);
+}
 
 std::uint64_t HostImportEpoch() {
     auto& state = Imports();
@@ -5517,6 +5559,7 @@ const char* ImportReleaseName(ImportRelease reason) {
         case ImportRelease::Unregistered: return "unregistered";
         case ImportRelease::Unmapped: return "unmapped";
         case ImportRelease::Label: return "label";
+        case ImportRelease::Idle: return "idle";
     }
     return "unknown";
 }
@@ -5664,12 +5707,14 @@ const HostImport* HostImportFor(const Context& context, std::uint64_t address, s
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
+    const bool sweep = idleSweepDue(state);
     // A hit is only valid while the registry has not changed since the imports were reconciled.
-    if (!importsStale(context, state) || refreshedFromLoggedChanges(context, state)) {
+    if (!sweep && (!importsStale(context, state) || refreshedFromLoggedChanges(context, state))) {
         if (const auto* entry = findImport(state, address, address + bytes)) return entry;
     }
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     refreshImports(context, state, lease);
+    if (sweep) retireIdleImports(context, state, lease, address, address + bytes);
     return importAccess(context, state, address, address + bytes, lease, requester);
 }
 

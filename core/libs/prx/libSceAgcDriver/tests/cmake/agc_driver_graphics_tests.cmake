@@ -251,9 +251,10 @@ if(BUILD_TESTING)
 
     add_test(NAME agc_host_import_validity COMMAND agc_driver_graphics_tests --host-import-validity)
     add_test(NAME agc_host_import_census COMMAND agc_driver_graphics_tests --host-import-census)
-    set_tests_properties(agc_host_import_validity agc_host_import_census PROPERTIES TIMEOUT 30)
+    add_test(NAME agc_host_import_idle_release COMMAND agc_driver_graphics_tests --host-import-idle)
+    set_tests_properties(agc_host_import_validity agc_host_import_census agc_host_import_idle_release PROPERTIES TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_host_import_validity agc_host_import_census PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        set_tests_properties(agc_host_import_validity agc_host_import_census agc_host_import_idle_release PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
     add_test(NAME agc_address_copy_cap COMMAND agc_driver_graphics_tests --address-copy-cap)

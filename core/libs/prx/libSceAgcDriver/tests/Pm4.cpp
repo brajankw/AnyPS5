@@ -446,7 +446,7 @@ void testHostMemoryLine() {
     after.made = {16, 700 * MiB};
     after.released = {7, 70 * MiB};
     after.releasedFor[release(ImportRelease::Replaced)] = {5, 50 * MiB};
-    after.releasedFor[release(ImportRelease::Budget)] = {2, 20 * MiB};
+    after.releasedFor[release(ImportRelease::Idle)] = {2, 20 * MiB};
     after.madeBy[requester(ImportRequester::Build)] = 14;
     after.madeBy[requester(ImportRequester::Access)] = 2;
     after.liveBy[requester(ImportRequester::Build)] = {7, 800 * MiB};
@@ -459,7 +459,7 @@ void testHostMemoryLine() {
     after.older = std::chrono::minutes(1);
     sample.hostImportCensus = AgcDriver::Graphics::FormatHostImportCensus(after, before);
     const auto withImports = HostMemoryLine(sample);
-    for (const char* part : {"host imports 1200 MiB (guest memory; host imports 9 (900 MiB) live over 900 MiB distinct, 3 MiB retired and still pinned;", "since the last line made 6 (600 MiB), released 3 (30 MiB) (replaced 1 (10 MiB), budget 2 (20 MiB), unregistered 0 (0 MiB), unmapped 0 (0 MiB), label 0 (0 MiB))", "live by last use: within 10 s 3 (300 MiB), within 60 s 2 (200 MiB), older 4 (400 MiB)", "build 7 (800 MiB) (4), access 2 (100 MiB) (2)", "live in the guest arena 6 (500 MiB), in the mapper window 2 (300 MiB), elsewhere 1 (100 MiB); through alias views 1 (64 MiB))"}) {
+    for (const char* part : {"host imports 1200 MiB (guest memory; host imports 9 (900 MiB) live over 900 MiB distinct, 3 MiB retired and still pinned;", "since the last line made 6 (600 MiB), released 3 (30 MiB) (replaced 1 (10 MiB), budget 0 (0 MiB), unregistered 0 (0 MiB), unmapped 0 (0 MiB), label 0 (0 MiB), idle 2 (20 MiB))", "live by last use: within 10 s 3 (300 MiB), within 60 s 2 (200 MiB), older 4 (400 MiB)", "build 7 (800 MiB) (4), access 2 (100 MiB) (2)", "live in the guest arena 6 (500 MiB), in the mapper window 2 (300 MiB), elsewhere 1 (100 MiB); through alias views 1 (64 MiB))"}) {
         check(withImports.find(part) != std::string::npos, (std::string("the host memory line lacks the import census part \"") + part + "\": " + withImports).c_str());
     }
     sample.guestPrivateBytes.reset();
