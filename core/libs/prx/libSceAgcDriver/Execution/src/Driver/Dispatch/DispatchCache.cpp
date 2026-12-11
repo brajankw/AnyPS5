@@ -2,7 +2,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include <algorithm>
+#include <bit>
 #include <cstdlib>
+#include <cstring>
 
 namespace AgcDriver::DriverDetail {
 
@@ -19,6 +23,133 @@ bool Driver::dataHits() {
 bool Driver::verifyDataHits() {
     static const bool verify = std::getenv("APS5_VERIFY_DATA_HITS") != nullptr;
     return verify;
+}
+
+namespace {
+
+constexpr std::size_t MaxDispatchAliases = 16384;
+constexpr std::size_t MaxRelocationReadWords = 1024;
+
+}
+
+bool Driver::dispatchRelocationEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_DISPATCH_RELOCATION") == nullptr;
+    return enabled;
+}
+
+bool Driver::verifyDispatchRelocation() {
+    static const bool verify = std::getenv("APS5_VERIFY_DISPATCH_RELOCATION") != nullptr;
+    return verify;
+}
+
+std::uint64_t Driver::dispatchIdentity(const DispatchKeyInputs& inputs) {
+    return mixDispatchKey(mixDispatchKey(0x6c62272e07bb0142ull, inputs.address), inputs.registeredShader);
+}
+
+std::uint64_t Driver::dispatchAliasKey(const DispatchKeyInputs& inputs, const DrawRelocation& relocation, bool& readable) {
+    return mixDispatchKey(dispatchKey(inputs.address, inputs.initiator, inputs.partialThreads, inputs.userData, *inputs.shader, inputs.windowSelects, &relocation, &readable), inputs.registeredShader);
+}
+
+void Driver::tagDispatchRelocation(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::ResourceCapture& capture, std::span<const std::uint32_t> userData, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied) {
+    const auto& compiled = *variant.compiled;
+    const bool eligible = dispatchRelocationEnabled() && compiled.imageTableRanges.empty() && compiled.bindlessTables.empty() && compiled.imageTablePoison.empty();
+    tagVariantRuns(variant, regions, capture.userDataUse, eligible, 0, supplied);
+    const auto& forwarded = compiled.shaderDataUserWords;
+    const auto forwardedFrom = [&](std::size_t slot, std::uint32_t index) { return slot < forwarded.size() && forwarded[slot] == index; };
+    const auto appears = [&](std::uint32_t index, std::uint32_t value) {
+        for (const auto& binding : compiled.bindings) {
+            const bool shaderData = binding.role == ShaderRecompiler::DescriptorRole::ShaderData;
+            for (std::size_t word = 0; word < binding.guestDescriptor.size(); ++word) {
+                if (binding.guestDescriptor[word] == value && !(shaderData && forwardedFrom(word, index))) return true;
+            }
+        }
+        for (std::size_t slot = 0; (slot + 1) * sizeof(std::uint32_t) <= compiled.pushConstants.size(); ++slot) {
+            std::uint32_t word = 0;
+            std::memcpy(&word, compiled.pushConstants.data() + slot * sizeof(std::uint32_t), sizeof(word));
+            if (word == value && !forwardedFrom(slot, index)) return true;
+        }
+        return std::any_of(compiled.specialization.begin(), compiled.specialization.end(), [&](const auto& constant) { return constant.value == value; });
+    };
+    auto relocatable = variant.relocatableWords;
+    for (auto bits = relocatable; bits != 0; bits &= bits - 1) {
+        const auto index = static_cast<std::uint32_t>(std::countr_zero(bits));
+        const bool based = std::find(variant.runBases.begin(), variant.runBases.end(), static_cast<std::int8_t>(index)) != variant.runBases.end();
+        if (index >= userData.size() || userData[index] == 0 || !based || appears(index, userData[index])) relocatable &= ~(std::uint64_t{1} << index);
+    }
+    variant.relocatableWords = relocatable;
+    variant.userWords.assign(userData.begin(), userData.end());
+}
+
+void Driver::learnDispatchRelocation(const DispatchKeyInputs& inputs, std::uint64_t key, const DispatchVariant& variant) {
+    if (!dispatchRelocationEnabled() || variant.relocatableWords == 0 || variant.userWords.size() != inputs.userData.size()) return;
+    auto shape = std::make_shared<DrawRelocation>();
+    std::size_t words = 0;
+    for (auto bits = variant.relocatableWords; bits != 0; bits &= bits - 1) {
+        const auto index = static_cast<std::uint32_t>(std::countr_zero(bits));
+        RelocatableUserWord word{index, {}, false, 0};
+        appendRelocatedReads(word, variant, index, variant.userWords[index]);
+        for (const auto& [offset, count] : word.reads) words += count;
+        shape->words.push_back(std::move(word));
+    }
+    if (shape->words.empty() || words > MaxRelocationReadWords) return;
+    bool readable = true;
+    const auto alias = dispatchAliasKey(inputs, *shape, readable);
+    if (!readable) return;
+    std::lock_guard cacheLock(dispatchCacheMutex);
+    dispatchRelocations[dispatchIdentity(inputs)] = std::move(shape);
+    if (dispatchAliases.size() >= MaxDispatchAliases) dispatchAliases.clear();
+    dispatchAliases[alias] = key;
+    ++entryCounters.relocationLearned;
+}
+
+std::shared_ptr<DispatchEntry> Driver::relocatedDispatchEntry(const DispatchKeyInputs& inputs) {
+    std::shared_ptr<const DrawRelocation> shape;
+    {
+        std::lock_guard cacheLock(dispatchCacheMutex);
+        const auto found = dispatchRelocations.find(dispatchIdentity(inputs));
+        if (found == dispatchRelocations.end()) return nullptr;
+        shape = found->second;
+        ++entryCounters.relocationTried;
+    }
+    bool readable = true;
+    const auto alias = dispatchAliasKey(inputs, *shape, readable);
+    std::lock_guard cacheLock(dispatchCacheMutex);
+    if (!readable) {
+        ++entryCounters.relocationUnreadable;
+        return nullptr;
+    }
+    const auto aliased = dispatchAliases.find(alias);
+    if (aliased == dispatchAliases.end()) return nullptr;
+    const auto donor = dispatchCache.find(aliased->second);
+    if (donor == dispatchCache.end()) {
+        dispatchAliases.erase(aliased);
+        return nullptr;
+    }
+    ++entryCounters.relocationFound;
+    auto relocated = std::make_shared<DispatchEntry>();
+    for (const auto& variant : donor->second->variants) {
+        if (variant == nullptr || variant->compiled == nullptr || variant->linking != nullptr || variant->userWords.size() != inputs.userData.size()) {
+            ++entryCounters.relocationRefused;
+            continue;
+        }
+        std::vector<UserWordMove> moves;
+        bool allowed = true;
+        for (std::uint32_t index = 0; index < inputs.userData.size(); ++index) {
+            const auto from = variant->userWords[index];
+            const auto to = inputs.userData[index];
+            if (from == to) continue;
+            allowed = allowed && index < 64 && (variant->relocatableWords >> index & 1u) != 0 && from != 0 && to != 0 && ((from ^ to) & 3u) == 0;
+            moves.push_back({index, from, to});
+        }
+        if (!allowed || moves.empty()) {
+            ++entryCounters.relocationRefused;
+            continue;
+        }
+        auto copy = relocatedVariant(variant, moves);
+        copy->registeredViews = variant->registeredViews;
+        relocated->variants.push_back(std::move(copy));
+    }
+    return relocated->variants.empty() ? nullptr : relocated;
 }
 
 std::size_t Driver::dispatchVariants() {

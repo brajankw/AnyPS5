@@ -76,11 +76,16 @@ struct DispatchVariant {
     std::vector<std::pair<std::uint32_t, std::uint32_t>> shaderDataPatches;
     std::uint64_t userDataMask = ~std::uint64_t{0};
     std::shared_ptr<const ShaderRecompiler::ShaderVertexStageInfo> vertexInfo;
+    std::vector<std::uint32_t> userWords;
 
     std::shared_ptr<ShaderMemory> memory;
     std::vector<ShaderRecompiler::MemoryRegion> captured;
     std::vector<std::pair<std::uint64_t, std::size_t>> spans;
     std::atomic<std::uint64_t> generation{0};
+};
+
+struct UserWordMove {
+    std::uint32_t index, from, to;
 };
 
 struct DispatchEntry {
@@ -95,6 +100,8 @@ struct EntryCounters {
     std::uint64_t lookups = 0, absent = 0, equal = 0, differing = 0, queuedStores = 0, inaccessible = 0, queuedLabel = 0, flushingImage = 0, publishMoved = 0, pendingMoved = 0, forgetMoved = 0, imagesFlushed = 0, runsSynced = 0, forgetSinceInsert = 0, replaced = 0, inserts = 0, unstable = 0, touches = 0;
 
     std::uint64_t runsValidated = 0, runsInserted = 0, retriesEqual = 0, retriesMoved = 0;
+    std::uint64_t relocationTried = 0, relocationUnreadable = 0, relocationFound = 0, relocationRefused = 0, relocationHits = 0, relocationDiffering = 0, relocationOther = 0, relocationLearned = 0, relocationVerified = 0;
+    double relocationUs = 0;
     double validateUs = 0;
 
     std::uint64_t differingClassified = 0, differingAddress = 0, differingData = 0, differingWalk = 0, differingMixed = 0, differingRunsChanged = 0, differingMatchedPrior = 0, differingWords = 0;

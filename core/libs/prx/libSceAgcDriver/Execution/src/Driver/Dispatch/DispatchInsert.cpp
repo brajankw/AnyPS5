@@ -45,7 +45,7 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
     return srtRegions;
 }
 
-void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking) {
+void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking, const DispatchKeyInputs* relocationInputs) {
     if (!noDispatchCache) {
         auto fresh = std::make_shared<DispatchVariant>();
         fresh->compiled = compiledResult;
@@ -61,14 +61,20 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         if (linking != nullptr) supplied.insert(supplied.end(), linking->dependencies.begin(), linking->dependencies.end());
         fresh->runs.reserve(srtRegions.size());
         fresh->words.reserve(capturedWords);
-        for (const auto& region : srtRegions) {
-            fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
-            const auto count = region.bytes.size() / sizeof(std::uint32_t);
-            const auto offset = fresh->words.size();
-            fresh->words.resize(offset + count);
-            std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
-            AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+        const bool relocation = relocationInputs != nullptr && capture != nullptr && linking == nullptr && !stampValidate() && dispatchRelocationEnabled();
+        if (relocation) {
+            tagDispatchRelocation(*fresh, srtRegions, *capture, relocationInputs->userData, supplied);
+        } else {
+            for (const auto& region : srtRegions) {
+                fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
+                const auto count = region.bytes.size() / sizeof(std::uint32_t);
+                const auto offset = fresh->words.size();
+                fresh->words.resize(offset + count);
+                std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
+                AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+            }
         }
+        const auto learned = relocation && fresh->relocatableWords != 0 ? fresh : nullptr;
 
         DataWordPositionCounts dataCounts;
         if (dataHits() && !stampValidate() && capture != nullptr && !capture->readTrace.leaves.empty()) {
@@ -114,7 +120,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
             stable = captureStable(srtRegions);
         }
-        std::lock_guard cacheLock(dispatchCacheMutex);
+        std::unique_lock cacheLock(dispatchCacheMutex);
         if (profile && missedEntry != nullptr && missedDiffering) classifyDiffering(address, key, *missedEntry->variants.front(), *fresh, capture.get(), entryCounters);
         if (stable) {
             ++entryCounters.inserts;
@@ -180,6 +186,9 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         } else {
             ++entryCounters.unstable;
         }
+        const bool kept = stable && dispatchCache.contains(key);
+        cacheLock.unlock();
+        if (kept && learned != nullptr) learnDispatchRelocation(*relocationInputs, key, *learned);
         phaseTiming.Phase(PhaseInsert);
     }
 }

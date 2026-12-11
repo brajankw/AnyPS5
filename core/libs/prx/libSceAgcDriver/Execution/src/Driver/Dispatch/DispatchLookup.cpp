@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
+#include <chrono>
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -27,7 +28,7 @@ const char* EntryOutcomeName(EntryOutcome outcome) {
 
 }
 
-void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, SlowDispatchLookup& slow) {
+void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, SlowDispatchLookup& slow, const DispatchKeyInputs* relocationInputs, bool* relocatedHit) {
     if (!noDispatchCache) {
 
         static const bool validateUnlocked = std::getenv("APS5_NO_UNLOCKED_VALIDATE") == nullptr;
@@ -37,6 +38,14 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         std::shared_ptr<DispatchEntry> entry = found != dispatchCache.end() ? found->second : nullptr;
         if (entry == nullptr) ++entryCounters.absent;
         if (validateUnlocked) cacheLock.unlock();
+        bool relocating = false;
+        const auto relocationStarted = std::chrono::steady_clock::now();
+        if (entry == nullptr && relocationInputs != nullptr && dispatchRelocationEnabled() && !stampValidate()) {
+            if (cacheLock.owns_lock()) cacheLock.unlock();
+            entry = relocatedDispatchEntry(*relocationInputs);
+            relocating = entry != nullptr;
+            if (!validateUnlocked) cacheLock.lock();
+        }
         phaseTiming.Phase(PhaseLookup);
         slow.entryFound = entry != nullptr;
         if (entry != nullptr) {
@@ -130,7 +139,13 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             const auto again = dispatchCache.find(key);
             const bool untouched = again != dispatchCache.end() && again->second == entry && variants.front()->generation.load(std::memory_order_acquire) == generation;
             auto& counters = entryCounters;
-            counters.validateUs += phaseMs[PhaseValidate] * 1000;
+            if (relocating) {
+                counters.relocationUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - relocationStarted).count();
+                if (current) ++counters.relocationHits;
+                else if (outcome == EntryOutcome::Differing) ++counters.relocationDiffering;
+                else ++counters.relocationOther;
+            }
+            if (!relocating) counters.validateUs += phaseMs[PhaseValidate] * 1000;
             counters.imagesFlushed += imagesFlushed;
             counters.runsSynced += runsSynced;
             for (std::size_t i = 0; i < compared && i < variants.size(); ++i) counters.runsValidated += variants[i]->runs.size();
@@ -139,7 +154,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             counters.variantsCompared += compared;
             slow.compared = compared;
             slow.outcome = EntryOutcomeName(outcome);
-            switch (outcome) {
+            if (!relocating) switch (outcome) {
                 case EntryOutcome::Equal: ++counters.equal; break;
                 case EntryOutcome::EqualData: ++counters.equal; break;
                 case EntryOutcome::Differing: ++counters.differing; break;
@@ -153,6 +168,10 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             }
             if (current) {
                 ++counters.variantHitsByRank[rank];
+                if (relocating) {
+                    applyShaderDataPatches(*variant);
+                    if (relocatedHit != nullptr) *relocatedHit = true;
+                }
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
@@ -177,6 +196,19 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 keepVariant = variant;
                 cached = true;
                 ++dispatchCacheHits;
+                if (relocating && again == dispatchCache.end()) {
+                    auto created = std::make_shared<DispatchEntry>();
+                    created->touched = dispatchCacheHits;
+                    accountVariant(*variant, true);
+                    created->variants.push_back(variant);
+                    dispatchOrder.push_front(key);
+                    created->order = dispatchOrder.begin();
+                    dispatchCache.emplace(key, std::move(created));
+                    while (dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes())) {
+                        eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
+                        ++dispatchCacheEvictions;
+                    }
+                }
                 if (untouched) {
                     if (restamped != 0) variant->generation.store(restamped, std::memory_order_release);
 
@@ -201,9 +233,9 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             } else {
                 if (traceCache) std::fprintf(stderr, "[dispatch-cache] 0x%llx %s\n", static_cast<unsigned long long>(address), outcome == EntryOutcome::QueuedStores ? "queued stores over the captured memory" : "captured memory changed");
 
-                missedEntry = entry;
-                missedDiffering = outcome == EntryOutcome::Differing;
-                if (!untouched) ++counters.replaced;
+                missedEntry = relocating ? nullptr : entry;
+                missedDiffering = !relocating && outcome == EntryOutcome::Differing;
+                if (!untouched && !relocating) ++counters.replaced;
             }
             if (profile && std::chrono::steady_clock::now() - counters.lastReport > std::chrono::seconds(10)) {
                 counters.lastReport = std::chrono::steady_clock::now();

@@ -182,12 +182,22 @@ std::uint64_t Driver::mixDispatchKey(std::uint64_t key, std::uint64_t value) {
     return (key ^ value) * 0x100000001b3ull;
 }
 
-std::uint64_t Driver::dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects) {
+std::uint64_t Driver::dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, const DrawRelocation* relocation, bool* readable) {
     std::uint64_t key = 0xcbf29ce484222325ull;
     key = mixDispatchKey(key, address);
     key = mixDispatchKey(key, initiator & 0x8000u);
     for (const auto threads : partialThreads) key = mixDispatchKey(key, threads);
-    for (const auto word : userData) key = mixDispatchKey(key, word);
+    for (std::size_t index = 0; index < userData.size(); ++index) {
+        const auto word = relocation != nullptr ? std::find_if(relocation->words.begin(), relocation->words.end(), [&](const RelocatableUserWord& candidate) { return candidate.reg == index; }) : std::vector<RelocatableUserWord>::const_iterator{};
+        if (relocation != nullptr && word != relocation->words.end()) {
+            bool known = true;
+            key = mixDispatchKey(key, relocatedContentKey(*word, userData[index], known));
+            if (!known && readable != nullptr) *readable = false;
+        } else {
+            key = mixDispatchKey(key, userData[index]);
+        }
+    }
+    if (relocation != nullptr) key = mixDispatchKey(key, 0x52454c4fu);
     if (windowSelects) key = mixDispatchKey(key, 0x57534c43u);
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {
@@ -673,6 +683,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     key = mixDispatchKey(key, reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    const DispatchKeyInputs relocationInputs{address, packet[4], compute.partialThreads, userData, &queue.shader, request.target.windowSelects, reinterpret_cast<std::uintptr_t>(registeredShader.get())};
+    bool relocatedHit = false;
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
         ++groupStats.keyMismatches;
@@ -752,7 +764,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         phaseTiming.Phase(PhaseLookup);
     } else {
         const auto lookupStarted = std::chrono::steady_clock::now();
-        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering, slowLookup);
+        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering, slowLookup, &relocationInputs, &relocatedHit);
         slowLookup.lookupMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lookupStarted).count();
     }
     slowLookup.program = address;
@@ -952,7 +964,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
-        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
+        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, &relocationInputs);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
@@ -1006,6 +1018,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     NoteAheadPrebuildUse(currentPacketOffset(), address, compiledResult.get());
     if (verifyDataHits() && dataHit) verifyDataHit(snapshot, codeOffset, request, memory, address, *keepVariant, liveWords, *compiledResult);
+    if (verifyDispatchRelocation() && relocatedHit) verifyRelocatedHit(snapshot, codeOffset, request, memory, address, *keepVariant, dataHit ? std::span<const std::uint32_t>(liveWords) : std::span<const std::uint32_t>(keepVariant->words), *compiledResult);
     if (AsyncDrawCompile() && compiledResult != nullptr && localDevice != nullptr && compiledResult->spirv.size() >= AsyncComputePipelineWords()) {
         const auto ahead = localDevice->ComputePipelineAhead(*compiledResult);
         if (ahead == VulkanDevice::PipelineAhead::Start) {

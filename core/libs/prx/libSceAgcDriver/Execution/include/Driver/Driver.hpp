@@ -60,6 +60,16 @@ struct DrawTail;
 struct SplitTableCallParts;
 struct SlowDispatchLookup;
 
+struct DispatchKeyInputs {
+    std::uint64_t address = 0;
+    std::uint32_t initiator = 0;
+    std::array<std::uint32_t, 3> partialThreads{};
+    std::span<const std::uint32_t> userData;
+    const Registers* shader = nullptr;
+    bool windowSelects = false;
+    std::uintptr_t registeredShader = 0;
+};
+
 struct PrecheckMemoCounts {
     std::uint64_t hits = 0;
     std::uint64_t records = 0;
@@ -136,6 +146,8 @@ public:
     static void tagUserValueWords(DispatchVariant& variant, const DrawProgram& program);
     static std::uint64_t relocatedContentKey(const RelocatableUserWord& word, std::uint32_t value, bool& readable);
     static void applyShaderDataPatches(DispatchVariant& variant);
+    static void appendRelocatedReads(RelocatableUserWord& word, const DispatchVariant& variant, std::uint32_t index, std::uint32_t value);
+    static std::shared_ptr<DispatchVariant> relocatedVariant(const std::shared_ptr<DispatchVariant>& variant, std::span<const UserWordMove> moves);
     static std::string dumpRequest(std::uint64_t address, const ShaderRecompiler::RecompileRequest& request, std::string_view suffix = {});
     static void reportSkip(const char* kind, const std::string& what);
     DrawEntryCounters DrawCacheCounters();
@@ -235,8 +247,8 @@ private:
     void eraseDispatchEntry(std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator it);
     void classifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh, const ShaderRecompiler::ResourceCapture* capture, EntryCounters& counters);
     void reportDispatchCache(EntryCounters& counters);
-    void lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, SlowDispatchLookup& slow);
-    void insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking = {});
+    void lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, SlowDispatchLookup& slow, const DispatchKeyInputs* relocationInputs = nullptr, bool* relocatedHit = nullptr);
+    void insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking = {}, const DispatchKeyInputs* relocationInputs = nullptr);
     void dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments = 0);
     void dispatchSplitTableCall(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments, SplitTableCallParts& split, const ShaderRecompiler::RecompileRequest& request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const ShaderRecompiler::ShaderComputeStageInfo& compute, const std::array<std::uint32_t, 3>& threadGroup, const std::shared_ptr<VulkanDevice>& localDevice);
     void verifyDataHit(const ShaderSnapshot& snapshot, std::size_t codeOffset, ShaderRecompiler::RecompileRequest request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const DispatchVariant& variant, std::span<const std::uint32_t> liveWords, const ShaderRecompiler::RecompileResult& patched);
@@ -336,7 +348,15 @@ private:
     void prebuildSkippedDispatch(const QueueState& queue, std::uint32_t initiator, const Submission& submission);
     static void CloseSkippedPrebuilds();
     static ShaderMemory::PendingWrite prebuildPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
-    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects);
+    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, const DrawRelocation* relocation = nullptr, bool* readable = nullptr);
+    static bool dispatchRelocationEnabled();
+    static bool verifyDispatchRelocation();
+    static std::uint64_t dispatchAliasKey(const DispatchKeyInputs& inputs, const DrawRelocation& relocation, bool& readable);
+    static std::uint64_t dispatchIdentity(const DispatchKeyInputs& inputs);
+    static void tagDispatchRelocation(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::ResourceCapture& capture, std::span<const std::uint32_t> userData, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied);
+    void learnDispatchRelocation(const DispatchKeyInputs& inputs, std::uint64_t key, const DispatchVariant& variant);
+    std::shared_ptr<DispatchEntry> relocatedDispatchEntry(const DispatchKeyInputs& inputs);
+    void verifyRelocatedHit(const ShaderSnapshot& snapshot, std::size_t codeOffset, ShaderRecompiler::RecompileRequest request, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint64_t address, const DispatchVariant& variant, std::span<const std::uint32_t> liveWords, const ShaderRecompiler::RecompileResult& reused);
     static std::uint64_t mixDispatchKey(std::uint64_t key, std::uint64_t value);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
@@ -567,6 +587,8 @@ private:
     std::list<std::uint64_t> drawOrder;
     std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> drawRelocations;
     std::unordered_map<std::uint64_t, std::uint64_t> drawAliases;
+    std::unordered_map<std::uint64_t, std::shared_ptr<const DrawRelocation>> dispatchRelocations;
+    std::unordered_map<std::uint64_t, std::uint64_t> dispatchAliases;
     DrawRelocationPending drawRelocationPending;
     std::unordered_map<std::uint64_t, DrawRelocationTrial> drawRelocationTrials;
     DrawRelocationCounters drawRelocationCounters;

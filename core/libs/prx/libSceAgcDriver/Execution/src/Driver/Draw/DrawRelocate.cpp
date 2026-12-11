@@ -200,6 +200,56 @@ std::size_t dropEveryOther(TMap& map) {
 
 }
 
+void Driver::appendRelocatedReads(RelocatableUserWord& word, const DispatchVariant& variant, std::uint32_t index, std::uint32_t value) {
+    const auto base = (static_cast<std::uint64_t>(word.high) << 32) + AlignedWord(value);
+    for (std::size_t run = 0; run < variant.runs.size() && run < variant.runBases.size(); ++run) {
+        if (variant.runBases[run] != static_cast<std::int8_t>(index)) continue;
+        word.reads.emplace_back(static_cast<std::int64_t>(variant.runs[run].first - base), static_cast<std::uint32_t>((variant.runs[run].second - variant.runs[run].first) / sizeof(std::uint32_t)));
+    }
+}
+
+std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const std::shared_ptr<DispatchVariant>& variant, std::span<const UserWordMove> moves) {
+    auto copy = std::make_shared<DispatchVariant>();
+    copy->runs = variant->runs;
+    copy->runBases = variant->runBases;
+    copy->relocatableWords = variant->relocatableWords;
+    copy->userWordsWalked = variant->userWordsWalked;
+    copy->valueWords = variant->valueWords;
+    copy->valueSlots = variant->valueSlots;
+    copy->calleeWords = variant->calleeWords;
+    copy->calleeReads = variant->calleeReads;
+    copy->decodePointerWords = variant->decodePointerWords;
+    copy->donor = variant->donor != nullptr ? variant->donor : variant;
+    copy->words = variant->words;
+    copy->forgetSerial = variant->forgetSerial;
+    copy->compiled = variant->compiled;
+    copy->meshIndexDescriptor = variant->meshIndexDescriptor;
+    copy->shader = variant->shader;
+    copy->dataPositions = variant->dataPositions;
+    copy->dataSlots = variant->dataSlots;
+    copy->flatBinding = variant->flatBinding;
+    copy->pushOffset = variant->pushOffset;
+    copy->vertexInfo = variant->vertexInfo;
+    copy->userWords = variant->userWords;
+    for (const auto& move : moves) {
+        const auto delta = AlignedWord(move.to) - AlignedWord(move.from);
+        for (std::size_t run = 0; run < copy->runs.size() && run < copy->runBases.size(); ++run) {
+            if (copy->runBases[run] != static_cast<std::int8_t>(move.index)) continue;
+            copy->runs[run].first += delta;
+            copy->runs[run].second += delta;
+        }
+        const auto& forwarded = variant->compiled->shaderDataUserWords;
+        for (std::uint32_t slot = 0; slot < forwarded.size(); ++slot) {
+            if (forwarded[slot] == move.index) copy->shaderDataPatches.emplace_back(slot, move.to);
+        }
+        for (const auto& [index, binding, word] : variant->valueSlots) {
+            if (index == move.index) copy->descriptorPatches.push_back({binding, word, move.to});
+        }
+        if (move.index < copy->userWords.size()) copy->userWords[move.index] = move.to;
+    }
+    return copy;
+}
+
 void Driver::learnPendingRelocation() {
     const auto pending = drawRelocationPending;
     drawRelocationPending = {};
@@ -240,11 +290,7 @@ void Driver::learnPendingRelocation() {
                 word.high = program.userData[index + 1];
             }
             if ((variant.decodePointerWords >> index & 1u) != 0 && index + 1 < program.userData.size()) word.high = program.userData[index + 1];
-            const auto base = (static_cast<std::uint64_t>(word.high) << 32) + AlignedWord(program.userData[index]);
-            for (std::size_t run = 0; run < variant.runs.size() && run < variant.runBases.size(); ++run) {
-                if (variant.runBases[run] != static_cast<std::int8_t>(index)) continue;
-                word.reads.emplace_back(static_cast<std::int64_t>(variant.runs[run].first - base), static_cast<std::uint32_t>((variant.runs[run].second - variant.runs[run].first) / sizeof(std::uint32_t)));
-            }
+            appendRelocatedReads(word, variant, index, program.userData[index]);
             shape->words.push_back(std::move(word));
             changed = true;
         }
@@ -303,44 +349,11 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
                 ++counters.refused;
                 continue;
             }
-            auto copy = std::make_shared<DispatchVariant>();
-            copy->runs = variant->runs;
-            copy->runBases = variant->runBases;
-            copy->relocatableWords = variant->relocatableWords;
-            copy->userWordsWalked = variant->userWordsWalked;
-            copy->valueWords = variant->valueWords;
-            copy->valueSlots = variant->valueSlots;
-            copy->calleeWords = variant->calleeWords;
-            copy->calleeReads = variant->calleeReads;
-            copy->decodePointerWords = variant->decodePointerWords;
-            copy->donor = variant->donor != nullptr ? variant->donor : variant;
-            copy->words = variant->words;
-            copy->forgetSerial = variant->forgetSerial;
-            copy->compiled = variant->compiled;
-            copy->meshIndexDescriptor = variant->meshIndexDescriptor;
-            copy->shader = variant->shader;
-            copy->dataPositions = variant->dataPositions;
-            copy->dataSlots = variant->dataSlots;
-            copy->flatBinding = variant->flatBinding;
-            copy->pushOffset = variant->pushOffset;
-            copy->vertexInfo = variant->vertexInfo;
+            std::vector<UserWordMove> stageMoves;
             for (const auto& move : moves) {
-                if (move.program != i) continue;
-                const auto delta = AlignedWord(move.to) - AlignedWord(move.from);
-                for (std::size_t run = 0; run < copy->runs.size() && run < copy->runBases.size(); ++run) {
-                    if (copy->runBases[run] != static_cast<std::int8_t>(move.index)) continue;
-                    copy->runs[run].first += delta;
-                    copy->runs[run].second += delta;
-                }
-                const auto& forwarded = variant->compiled->shaderDataUserWords;
-                for (std::uint32_t slot = 0; slot < forwarded.size(); ++slot) {
-                    if (forwarded[slot] == move.index) copy->shaderDataPatches.emplace_back(slot, move.to);
-                }
-                for (const auto& [index, binding, word] : variant->valueSlots) {
-                    if (index == move.index) copy->descriptorPatches.push_back({binding, word, move.to});
-                }
+                if (move.program == i) stageMoves.push_back({move.index, move.from, move.to});
             }
-            relocated->stages[i].push_back(std::move(copy));
+            relocated->stages[i].push_back(relocatedVariant(variant, stageMoves));
         }
     }
     patches.clear();
