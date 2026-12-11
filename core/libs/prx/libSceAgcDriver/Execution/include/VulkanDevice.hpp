@@ -153,7 +153,7 @@ public:
     std::uint64_t ComputePipelinesCreated() const;
     std::uint64_t ComputePipelinesCompiledByHelper() const;
     static bool RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error);
-    static bool RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe = {}, const std::function<bool()>& awaitRoom = {}, std::string_view label = {}, const std::function<void(const std::string&)>& log = {});
+    static bool RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe = {}, const std::function<bool()>& awaitRoom = {}, std::string_view label = {}, const std::function<void(const std::string&)>& log = {}, const std::function<std::string()>& describeRoom = {});
     ~VulkanDevice();
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;

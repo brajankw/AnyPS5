@@ -4106,22 +4106,23 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<bool()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log) {
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<bool()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<std::string()>& describeRoom) {
     const auto say = [&](const std::string& line) {
         if (log) log(line);
         else std::fprintf(stderr, "%s\n", line.c_str());
     };
     const std::string name = label.empty() ? std::string("a compute build") : std::string(label);
+    const auto room = [&] { return describeRoom ? " (" + describeRoom() + ")" : std::string(); };
     runs = 0;
     std::string first;
     for (;;) {
         ++runs;
         const auto waitStarted = std::chrono::steady_clock::now();
-        const bool room = !awaitRoom || awaitRoom();
+        const bool roomFound = !awaitRoom || awaitRoom();
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
-        const auto held = " after waiting " + std::to_string(waited) + " ms for host memory" + (room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
+        const auto held = " after waiting " + std::to_string(waited) + " ms for host memory" + (roomFound ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway") + room();
         if (runs == 2) say("[compute-helper] " + name + ": the helper's second run starts" + held);
-        else if (waited > 0 || !room) say("[compute-helper] " + name + ": the helper starts" + held);
+        else if (waited > 0 || !roomFound) say("[compute-helper] " + name + ": the helper starts" + held);
         std::error_code ignored;
         std::filesystem::remove(cacheOutPath, ignored);
         if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe)) return true;
@@ -4131,7 +4132,7 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
             return false;
         }
         first = error;
-        say("[compute-helper] " + name + ": " + error + "; the helper said nothing of its own, so it runs once more, when host memory has room again, before the build falls back to an in-process compile");
+        say("[compute-helper] " + name + ": " + error + room() + "; the helper said nothing of its own, so it runs once more, when host memory has room again, before the build falls back to an in-process compile");
     }
 }
 
@@ -8241,7 +8242,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                         ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [](std::uint64_t used) { PipelineCompileMemory().NoteUsed(used); }, [] {
                             PipelineCompileMemory().NoteUsed(0);
                             return PipelineCompileMemory().AwaitRoom(ComputeCompileHelperRetryWait);
-                        }, label);
+                        }, label, {}, [] { return PipelineCompileMemory().RoomText(); });
                         return VK_SUCCESS;
                     }));
                 }

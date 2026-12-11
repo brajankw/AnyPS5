@@ -366,6 +366,18 @@ public:
         return retries;
     }
 
+    std::string RoomText() const {
+        const auto available = headroom ? headroom() : std::nullopt;
+        const auto job = jobHeadroom ? jobHeadroom() : std::nullopt;
+        std::uint64_t charged = 0;
+        {
+            std::lock_guard lock(mutex);
+            charged = backgroundBytes + foregroundBytes;
+        }
+        const auto mib = [](std::optional<std::uint64_t> bytes) { return bytes ? std::to_string(*bytes >> 20u) + " MiB" : std::string("unknown"); };
+        return "host memory available " + mib(available) + ", job room " + mib(job) + ", reserve " + mib(reserve) + ", compiles in flight charged " + mib(charged);
+    }
+
     std::uint64_t Skipped() const {
         std::lock_guard lock(mutex);
         return skipped;

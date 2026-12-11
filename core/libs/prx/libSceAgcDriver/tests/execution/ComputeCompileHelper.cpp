@@ -96,7 +96,7 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
             ++waits;
             if (waits == 2) std::this_thread::sleep_for(std::chrono::milliseconds(20));
             return room;
-        }, "0x1234 (5 SPIR-V words)", [&](const std::string& line) { lines.push_back(line); });
+        }, "0x1234 (5 SPIR-V words)", [&](const std::string& line) { lines.push_back(line); }, [] { return std::string("host memory available 1 MiB"); });
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
         return ran;
@@ -114,6 +114,7 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
         return line.find("0x1234 (5 SPIR-V words)") != std::string::npos && at != std::string::npos && std::strtoll(line.c_str() + at + std::strlen("the helper's second run starts after waiting "), nullptr, 10) >= 20;
     }), "the log does not say when the helper's second run started and how long it waited for host memory");
     Require(!logged("the helper starts"), "the log reported a wait before a first run that did not wait");
+    Require(logged("helper exited with code") && logged("(host memory available 1 MiB)") && std::ranges::count_if(lines, [](const std::string& line) { return line.find("(host memory available 1 MiB)") != std::string::npos; }) == 2, "the log does not give the host memory when the helper ended silently and when its second run started");
     ran = run("silent", runs, error);
     Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
     ran = run("message-once", runs, error);
