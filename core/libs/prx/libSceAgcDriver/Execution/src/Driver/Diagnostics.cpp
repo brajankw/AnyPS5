@@ -37,6 +37,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -696,6 +697,7 @@ std::string HostMemoryLine(const HostMemorySample& sample) {
     line += ", compiles in flight " + std::to_string(sample.compilesInFlight) + " charged " + mib(sample.compileChargedBytes);
     line += ", result memo " + mib(sample.resultMemoBytes) + " in tables of " + mib(sample.resultMemoTableBytes) + ", resource plans " + std::to_string(sample.resourcePlans) + " " + mib(sample.resourcePlanBytes);
     line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views; SPIR-V taken out of the working set after module creation " + mib(sample.spirvReleasedBytes) + " in " + std::to_string(sample.spirvReleases) + " releases, " + std::to_string(sample.spirvReleaseRefusals) + " not file-backed), host imports " + mib(sample.hostImportBytes) + " (guest memory" + (sample.hostImportCensus.empty() ? std::string() : "; " + sample.hostImportCensus) + ")";
+    if (!sample.pipelineMemory.empty()) line += "; " + sample.pipelineMemory;
     const auto remainder = HostMemoryRemainder(sample);
     if (!remainder) {
         line += "; remainder unknown";
@@ -810,6 +812,7 @@ HostMemorySample SampleHostMemory() {
     sample.spirvReleases = released.releases;
     sample.spirvReleasedBytes = released.bytes;
     sample.spirvReleaseRefusals = released.refused;
+    sample.pipelineMemory = Graphics::FormatPipelineMemory(Graphics::PipelineMemory());
     const auto guest = SampleGuestArena();
     sample.guestPrivateBytes = guest.privateBytes;
     sample.guestMappedBytes = guest.mappedBytes;

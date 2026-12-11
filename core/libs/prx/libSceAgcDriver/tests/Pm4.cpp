@@ -16,6 +16,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -39,6 +40,7 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -402,6 +404,151 @@ void testHostCensus() {
     }
     const auto live = TakeHostCensus();
     check(live.regions != 0 && live.outsidePrivate != 0 && live.privateResident.value_or(0) != 0, "the census of this process found no committed private memory or no resident private bytes");
+}
+
+namespace pipelinememory {
+
+std::atomic<std::uint64_t> fakePrivate{std::uint64_t{1} << 30u};
+std::atomic<std::uint64_t> nextHandle{0x1000};
+std::atomic<int> rendezvous{0};
+std::atomic<bool> allocate{false};
+std::atomic<bool> failCompute{false};
+std::mutex heldMutex;
+std::map<std::uint64_t, std::vector<std::byte>> held;
+
+std::optional<std::uint64_t> fakeReader() {
+    return fakePrivate.load();
+}
+
+VkPipeline handle() {
+    return reinterpret_cast<VkPipeline>(static_cast<std::uintptr_t>(nextHandle.fetch_add(8)));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL createGraphics(VkDevice, VkPipelineCache, std::uint32_t count, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipelines) {
+    if (rendezvous.load() != 0) {
+        rendezvous.fetch_add(1);
+        while (rendezvous.load() < 3) std::this_thread::yield();
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        fakePrivate += std::uint64_t{5} << 20u;
+        pipelines[index] = handle();
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL createCompute(VkDevice, VkPipelineCache, std::uint32_t count, const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline* pipelines) {
+    if (failCompute.load()) {
+        for (std::uint32_t index = 0; index < count; ++index) pipelines[index] = VK_NULL_HANDLE;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        fakePrivate += std::uint64_t{3} << 20u;
+        pipelines[index] = handle();
+        if (allocate.load()) {
+            std::vector<std::byte> bytes(std::size_t{32} << 20u);
+            for (std::size_t offset = 0; offset < bytes.size(); offset += 4096) bytes[offset] = std::byte{1};
+            std::lock_guard lock(heldMutex);
+            held.emplace(reinterpret_cast<std::uintptr_t>(pipelines[index]), std::move(bytes));
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL destroy(VkDevice, VkPipeline pipeline, const VkAllocationCallbacks*) {
+    if (pipeline == VK_NULL_HANDLE) return;
+    fakePrivate -= std::uint64_t{2} << 20u;
+    std::lock_guard lock(heldMutex);
+    held.erase(reinterpret_cast<std::uintptr_t>(pipeline));
+}
+
+VKAPI_ATTR void VKAPI_CALL other() {}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolver(VkDevice, const char* name) {
+    if (std::strcmp(name, "vkCreateGraphicsPipelines") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&createGraphics);
+    if (std::strcmp(name, "vkCreateComputePipelines") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&createCompute);
+    if (std::strcmp(name, "vkDestroyPipeline") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&destroy);
+    if (std::strcmp(name, "vkCmdDraw") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&other);
+    return nullptr;
+}
+
+}
+
+void testPipelineMemory() {
+    using namespace AgcDriver::Graphics;
+    namespace mock = pipelinememory;
+    constexpr std::int64_t MiB = std::int64_t{1} << 20;
+    const auto device = reinterpret_cast<VkDevice>(static_cast<std::uintptr_t>(0x5000));
+    const auto proc = AccountPipelineMemory(device, &mock::resolver);
+    check(proc(device, "vkCmdDraw") == reinterpret_cast<PFN_vkVoidFunction>(&mock::other) && proc(device, "vkCmdDispatch") == nullptr, "the pipeline memory resolver changed an entry point it does not count");
+    const auto createGraphics = reinterpret_cast<PFN_vkCreateGraphicsPipelines>(proc(device, "vkCreateGraphicsPipelines"));
+    const auto createCompute = reinterpret_cast<PFN_vkCreateComputePipelines>(proc(device, "vkCreateComputePipelines"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyPipeline>(proc(device, "vkDestroyPipeline"));
+    check(createGraphics != &mock::createGraphics && createCompute != &mock::createCompute && destroy != &mock::destroy, "the pipeline memory resolver did not wrap pipeline creation and destruction");
+    SetPipelineMemoryReader(&mock::fakeReader);
+    const auto start = PipelineMemory();
+    const auto graphics = [](const PipelineMemoryTotals& totals) { return totals.kinds[static_cast<std::size_t>(PipelineKind::Graphics)]; };
+    const auto compute = [](const PipelineMemoryTotals& totals) { return totals.kinds[static_cast<std::size_t>(PipelineKind::Compute)]; };
+    std::array<VkPipeline, 2> two{};
+    std::array<VkGraphicsPipelineCreateInfo, 2> graphicsInfos{};
+    check(createGraphics(device, VK_NULL_HANDLE, 2, graphicsInfos.data(), nullptr, two.data()) == VK_SUCCESS, "the wrapped graphics creation failed");
+    VkPipeline one = VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo computeInfo{};
+    check(createCompute(device, VK_NULL_HANDLE, 1, &computeInfo, nullptr, &one) == VK_SUCCESS, "the wrapped compute creation failed");
+    auto now = PipelineMemory();
+    check(graphics(now).created == graphics(start).created + 2 && graphics(now).createdBytes == graphics(start).createdBytes + 10 * MiB && graphics(now).createdAlone == graphics(start).createdAlone + 2 && graphics(now).createdAloneBytes == graphics(start).createdAloneBytes + 10 * MiB, "two graphics pipelines made alone were not counted with the private bytes across their creation");
+    check(compute(now).created == compute(start).created + 1 && compute(now).createdBytes == compute(start).createdBytes + 3 * MiB, "a compute pipeline was not counted with the private bytes across its creation");
+    mock::failCompute = true;
+    VkPipeline failed = VK_NULL_HANDLE;
+    check(createCompute(device, VK_NULL_HANDLE, 1, &computeInfo, nullptr, &failed) == VK_ERROR_OUT_OF_HOST_MEMORY, "the wrapped creation did not return the driver's error");
+    mock::failCompute = false;
+    check(compute(PipelineMemory()).created == compute(now).created, "a failed creation was counted as a pipeline");
+    destroy(device, two[0], nullptr);
+    destroy(device, VK_NULL_HANDLE, nullptr);
+    destroy(device, reinterpret_cast<VkPipeline>(static_cast<std::uintptr_t>(0x8)), nullptr);
+    now = PipelineMemory();
+    check(graphics(now).destroyed == graphics(start).destroyed + 1 && graphics(now).destroyedBytes == graphics(start).destroyedBytes + 2 * MiB && now.destroyedUnknown == start.destroyedUnknown + 1, "destroying a counted pipeline, a null handle and a pipeline made before the count were not told apart");
+    const auto beforeOverlap = PipelineMemory();
+    mock::rendezvous = 1;
+    std::array<VkPipeline, 2> overlapped{};
+    std::thread first([&] { static_cast<void>(createGraphics(device, VK_NULL_HANDLE, 1, graphicsInfos.data(), nullptr, &overlapped[0])); });
+    std::thread second([&] { static_cast<void>(createGraphics(device, VK_NULL_HANDLE, 1, graphicsInfos.data(), nullptr, &overlapped[1])); });
+    first.join();
+    second.join();
+    mock::rendezvous = 0;
+    now = PipelineMemory();
+    check(graphics(now).created == graphics(beforeOverlap).created + 2 && graphics(now).createdAlone == graphics(beforeOverlap).createdAlone, "two graphics creations that overlapped were counted as made alone");
+    SetPipelineMemoryReader(nullptr);
+    const auto beforeLive = PipelineMemory();
+    mock::allocate = true;
+    std::array<VkPipeline, 4> live{};
+    for (auto& pipeline : live) check(createCompute(device, VK_NULL_HANDLE, 1, &computeInfo, nullptr, &pipeline) == VK_SUCCESS, "the wrapped compute creation failed");
+    mock::allocate = false;
+    now = PipelineMemory();
+    check(compute(now).createdBytes - compute(beforeLive).createdBytes >= 4 * 30 * MiB, ("the private bytes the process gained across four creations that kept 32 MiB each were not counted: " + std::to_string((compute(now).createdBytes - compute(beforeLive).createdBytes) / MiB) + " MiB").c_str());
+    for (const auto pipeline : live) destroy(device, pipeline, nullptr);
+    const auto afterLive = PipelineMemory();
+    check(compute(afterLive).destroyedBytes - compute(now).destroyedBytes >= 4 * 30 * MiB, ("the private bytes freed across four destructions were not counted: " + std::to_string((compute(afterLive).destroyedBytes - compute(now).destroyedBytes) / MiB) + " MiB").c_str());
+    check(afterLive.failedSamples == start.failedSamples && afterLive.samples > start.samples, "the private bytes could not be read around a pipeline creation");
+    constexpr int Reads = 20000;
+    const auto timed = std::chrono::steady_clock::now();
+    std::uint64_t total = 0;
+    for (int read = 0; read < Reads; ++read) total += QuickPrivateBytes().value_or(0);
+    const auto microseconds = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - timed).count() / Reads;
+    std::printf("private-byte read: %.2f us each over %d reads\n", microseconds, Reads);
+    check(total != 0 && microseconds < 50.0, "reading the private bytes took 50 us or more");
+    PipelineMemoryTotals synthetic;
+    synthetic.kinds[static_cast<std::size_t>(PipelineKind::Graphics)] = {226, 1234 * MiB, 180, 900 * MiB, 226 * 5'000'000ull, 3, 12 * MiB};
+    synthetic.kinds[static_cast<std::size_t>(PipelineKind::Compute)] = {272, 2048 * MiB, 100, -4 * MiB, 272 * 1'000'000ull, 0, 0};
+    synthetic.destroyedUnknown = 2;
+    synthetic.samples = 1000;
+    synthetic.sampleNanoseconds = 1800000;
+    const auto text = FormatPipelineMemory(synthetic);
+    for (const char* part : {"pipelines made in process: graphics 226 created, private +1234 MiB across their creation (180 created alone +900 MiB, 5.0 ms each), 3 destroyed -12 MiB, net +1222 MiB", "compute 272 created, private +2048 MiB across their creation (100 created alone -4 MiB, 1.0 ms each), 0 destroyed +0 MiB, net +2048 MiB", "2 destroyed that were made before the count; 1000 private-byte reads at 1.80 us each, 0 failed"}) {
+        check(text.find(part) != std::string::npos, (std::string("the pipeline memory text lacks \"") + part + "\": " + text).c_str());
+    }
+    AgcDriver::DriverDetail::HostMemorySample sample;
+    sample.pipelineMemory = text;
+    check(AgcDriver::DriverDetail::HostMemoryLine(sample).find("; pipelines made in process: graphics 226 created") != std::string::npos, "the host memory line lacks the pipelines made in process");
 }
 
 void testFileViewResidency() {
@@ -4102,6 +4249,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "draw-cache-entry-limit") {
             testDrawCacheEntryLimit();
             std::puts("PM4 draw cache entry limit test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "pipeline-memory") {
+            testPipelineMemory();
+            std::puts("PM4 pipeline memory test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "file-view-residency") {

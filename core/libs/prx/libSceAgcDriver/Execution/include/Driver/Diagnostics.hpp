@@ -220,6 +220,7 @@ struct HostMemorySample {
     std::uint64_t spirvReleases = 0;
     std::uint64_t spirvReleasedBytes = 0;
     std::uint64_t spirvReleaseRefusals = 0;
+    std::string pipelineMemory;
 };
 
 std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample);

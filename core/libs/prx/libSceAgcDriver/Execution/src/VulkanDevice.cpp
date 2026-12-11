@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
@@ -3495,6 +3496,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->contextReady = true;
         return;
     }
+    if (DriverDetail::HostMemoryLineEnabled()) state->deviceProc = Graphics::AccountPipelineMemory(state->device, state->deviceProc);
     if (checkpoints) state->deviceProc = Graphics::CheckpointCommandKinds(state->device, state->deviceProc);
     if (state->deferDestruction) state->contextDeviceProc = Graphics::DeferDestructionToIdle(state->device, state->deviceProc);
     if (calibratedTimestamps != nullptr) {
