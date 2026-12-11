@@ -36,7 +36,10 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         ++entryCounters.lookups;
         const auto found = dispatchCache.find(key);
         std::shared_ptr<DispatchEntry> entry = found != dispatchCache.end() ? found->second : nullptr;
-        if (entry == nullptr) ++entryCounters.absent;
+        if (entry == nullptr) {
+            ++entryCounters.absent;
+            if (dispatchEvictedKeys.contains(key)) ++entryCounters.absentEvicted;
+        }
         if (validateUnlocked) cacheLock.unlock();
         bool relocating = false;
         const auto relocationStarted = std::chrono::steady_clock::now();
@@ -204,10 +207,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     dispatchOrder.push_front(key);
                     created->order = dispatchOrder.begin();
                     dispatchCache.emplace(key, std::move(created));
-                    while (dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes())) {
-                        eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
-                        ++dispatchCacheEvictions;
-                    }
+                    while (dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes())) evictDispatchEntry();
                 }
                 if (untouched) {
                     if (restamped != 0) variant->generation.store(restamped, std::memory_order_release);

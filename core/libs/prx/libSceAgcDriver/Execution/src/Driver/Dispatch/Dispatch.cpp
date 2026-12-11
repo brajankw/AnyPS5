@@ -964,6 +964,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
+        if (!resolving && !noDispatchCache) noteUncachedDispatch(stagedPlain, !CacheableResult(*compiledResult));
         if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, &relocationInputs);
         if (linking != nullptr) linking->AppendRegions(captured);
     }

@@ -32,6 +32,10 @@ constexpr std::size_t MaxRelocationReadWords = 1024;
 
 }
 
+std::size_t Driver::DispatchRelocationReadWords() {
+    return MaxRelocationReadWords;
+}
+
 bool Driver::dispatchRelocationEnabled() {
     static const bool enabled = std::getenv("APS5_NO_DISPATCH_RELOCATION") == nullptr;
     return enabled;
@@ -50,9 +54,13 @@ std::uint64_t Driver::dispatchAliasKey(const DispatchKeyInputs& inputs, const Dr
     return mixDispatchKey(dispatchKey(inputs.address, inputs.initiator, inputs.partialThreads, inputs.userData, *inputs.shader, inputs.windowSelects, &relocation, &readable), inputs.registeredShader);
 }
 
+bool Driver::relocatableResult(const ShaderRecompiler::RecompileResult& compiled) {
+    return compiled.imageTableRanges.empty() && compiled.bindlessTables.empty() && compiled.imageTablePoison.empty();
+}
+
 void Driver::tagDispatchRelocation(DispatchVariant& variant, std::span<const ShaderRecompiler::MemoryRegion> regions, const ShaderRecompiler::ResourceCapture& capture, std::span<const std::uint32_t> userData, std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> supplied) {
     const auto& compiled = *variant.compiled;
-    const bool eligible = dispatchRelocationEnabled() && compiled.imageTableRanges.empty() && compiled.bindlessTables.empty() && compiled.imageTablePoison.empty();
+    const bool eligible = dispatchRelocationEnabled() && relocatableResult(compiled);
     tagVariantRuns(variant, regions, capture.userDataUse, eligible, 0, supplied);
     const auto& forwarded = compiled.shaderDataUserWords;
     const auto forwardedFrom = [&](std::size_t slot, std::uint32_t index) { return slot < forwarded.size() && forwarded[slot] == index; };
@@ -91,13 +99,26 @@ void Driver::learnDispatchRelocation(const DispatchKeyInputs& inputs, std::uint6
         for (const auto& [offset, count] : word.reads) words += count;
         shape->words.push_back(std::move(word));
     }
-    if (shape->words.empty() || words > MaxRelocationReadWords) return;
+    if (shape->words.empty() || words > MaxRelocationReadWords) {
+        std::lock_guard cacheLock(dispatchCacheMutex);
+        ++(shape->words.empty() ? entryCounters.learnNoWord : entryCounters.learnTooManyReads);
+        return;
+    }
     bool readable = true;
     const auto alias = dispatchAliasKey(inputs, *shape, readable);
-    if (!readable) return;
     std::lock_guard cacheLock(dispatchCacheMutex);
-    dispatchRelocations[dispatchIdentity(inputs)] = std::move(shape);
-    if (dispatchAliases.size() >= MaxDispatchAliases) dispatchAliases.clear();
+    if (!readable) {
+        ++entryCounters.learnUnreadable;
+        return;
+    }
+    auto& held = dispatchRelocations[dispatchIdentity(inputs)];
+    const auto sameWord = [](const RelocatableUserWord& left, const RelocatableUserWord& right) { return left.reg == right.reg && left.high == right.high && left.value == right.value && left.reads == right.reads; };
+    if (held != nullptr && !std::equal(held->words.begin(), held->words.end(), shape->words.begin(), shape->words.end(), sameWord)) ++entryCounters.learnReplaced;
+    held = std::move(shape);
+    if (dispatchAliases.size() >= MaxDispatchAliases) {
+        dispatchAliases.clear();
+        ++entryCounters.aliasesCleared;
+    }
     dispatchAliases[alias] = key;
     ++entryCounters.relocationLearned;
 }
@@ -107,7 +128,10 @@ std::shared_ptr<DispatchEntry> Driver::relocatedDispatchEntry(const DispatchKeyI
     {
         std::lock_guard cacheLock(dispatchCacheMutex);
         const auto found = dispatchRelocations.find(dispatchIdentity(inputs));
-        if (found == dispatchRelocations.end()) return nullptr;
+        if (found == dispatchRelocations.end()) {
+            ++entryCounters.relocationUnlearned;
+            return nullptr;
+        }
         shape = found->second;
         ++entryCounters.relocationTried;
     }
@@ -119,9 +143,13 @@ std::shared_ptr<DispatchEntry> Driver::relocatedDispatchEntry(const DispatchKeyI
         return nullptr;
     }
     const auto aliased = dispatchAliases.find(alias);
-    if (aliased == dispatchAliases.end()) return nullptr;
+    if (aliased == dispatchAliases.end()) {
+        ++entryCounters.relocationNoAlias;
+        return nullptr;
+    }
     const auto donor = dispatchCache.find(aliased->second);
     if (donor == dispatchCache.end()) {
+        ++entryCounters.relocationDonorGone;
         dispatchAliases.erase(aliased);
         return nullptr;
     }
@@ -233,6 +261,20 @@ void Driver::accountVariant(const DispatchVariant& variant, bool added) {
         --dispatchCacheVariants;
         dispatchCacheVariantBytes -= bytes;
     }
+}
+
+void Driver::evictDispatchEntry() {
+    const auto key = dispatchOrder.back();
+    eraseDispatchEntry(dispatchCache.find(key));
+    ++dispatchCacheEvictions;
+    if (dispatchEvictedKeys.size() >= MaxDispatchAliases * 4) dispatchEvictedKeys.clear();
+    dispatchEvictedKeys.insert(key);
+}
+
+void Driver::noteUncachedDispatch(bool staged, bool poisoned) {
+    if (!staged && !poisoned) return;
+    std::lock_guard cacheLock(dispatchCacheMutex);
+    ++(staged ? entryCounters.uncachedStaged : entryCounters.uncachedPoisoned);
 }
 
 void Driver::eraseDispatchEntry(std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator it) {

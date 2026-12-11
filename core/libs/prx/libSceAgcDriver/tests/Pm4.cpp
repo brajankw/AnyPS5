@@ -152,6 +152,12 @@ struct DriverTestAccess {
         while (!driver.dispatchCache.empty()) driver.eraseDispatchEntry(driver.dispatchCache.begin());
     }
 
+    static bool EvictedBefore(std::uint64_t key) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        return driver.dispatchEvictedKeys.contains(key);
+    }
+
     static std::uint64_t DispatchBytes() {
         return Driver::Get().DispatchCacheSize().variantBytes;
     }
@@ -728,6 +734,18 @@ void testDispatchCacheSharedPages() {
     check(Access::InsertDispatch(6000, after), "the recaptured dispatch entry was not kept");
     check(after->chunks[10] != before->chunks[10] && after->chunks[9] == before->chunks[9], "a page whose content changed was shared with the dispatch entry that recorded the old content, or an unchanged page was not shared");
     check(Access::Validate(*after) == EntryOutcome::Equal && Access::Validate(*before) == EntryOutcome::Differing, "after a page changed, the new dispatch variant did not hit or the old one did not miss");
+    Access::ClearDispatch();
+
+    constexpr std::size_t DistinctEntries = 12;
+    constexpr std::uint64_t DistinctBase = 0x7f0000000000ull;
+    for (std::size_t entry = 0; entry < DistinctEntries; ++entry) {
+        runs.clear();
+        words.assign(SharedPages * PageWords, static_cast<std::uint32_t>(entry + 1u));
+        for (std::size_t page = 0; page < SharedPages; ++page) runs.emplace_back(DistinctBase + (entry * SharedPages + page) * 4096u, DistinctBase + (entry * SharedPages + page + 1u) * 4096u);
+        static_cast<void>(Access::InsertDispatch(7000 + entry, Access::DispatchVariantOver(runs, words)));
+    }
+    check(!Access::HasDispatch(7000) && Access::HasDispatch(7000 + DistinctEntries - 1u), "twelve dispatch entries over 3 MiB of distinct pages did not evict the oldest from a 2 MiB budget");
+    check(Access::EvictedBefore(7000) && !Access::EvictedBefore(7000 + DistinctEntries - 1u), "the dispatch cache did not remember which keys it evicted for space");
     Access::ClearDispatch();
 }
 

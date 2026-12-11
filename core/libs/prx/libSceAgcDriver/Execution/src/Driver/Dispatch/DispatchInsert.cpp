@@ -86,10 +86,7 @@ void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVar
     const auto over = [&] { return dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes()); };
     if (over()) {
         if (lru) {
-            while (over()) {
-                eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
-                ++dispatchCacheEvictions;
-            }
+            while (over()) evictDispatchEntry();
         } else {
             dispatchCacheEvictions += dispatchCache.size();
             dispatchCache.clear();
@@ -131,6 +128,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             }
         }
         const auto learned = relocation && fresh->relocatableWords != 0 ? fresh : nullptr;
+        const bool wanted = relocationInputs != nullptr && capture != nullptr && !stampValidate() && dispatchRelocationEnabled();
 
         DataWordPositionCounts dataCounts;
         if (dataHits() && !stampValidate() && capture != nullptr && !capture->readTrace.leaves.empty()) {
@@ -192,6 +190,11 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             storeDispatchVariant(key, std::move(fresh), missedEntry, attachVariant);
         } else {
             ++entryCounters.unstable;
+        }
+        if (stable && wanted && learned == nullptr) {
+            if (linking != nullptr) ++entryCounters.learnLinked;
+            else if (!relocatableResult(*compiledResult)) ++entryCounters.learnTables;
+            else ++entryCounters.learnNoWord;
         }
         const bool kept = stable && dispatchCache.contains(key);
         cacheLock.unlock();

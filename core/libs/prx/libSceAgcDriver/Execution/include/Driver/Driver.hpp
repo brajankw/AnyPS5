@@ -252,6 +252,10 @@ private:
     static std::uint64_t variantBytes(const DispatchVariant& variant);
     void accountVariant(const DispatchVariant& variant, bool added);
     void eraseDispatchEntry(std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator it);
+    void evictDispatchEntry();
+    void noteUncachedDispatch(bool staged, bool poisoned);
+    static bool relocatableResult(const ShaderRecompiler::RecompileResult& compiled);
+    static std::size_t DispatchRelocationReadWords();
     void storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant);
     void classifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh, const ShaderRecompiler::ResourceCapture* capture, EntryCounters& counters);
     void reportDispatchCache(EntryCounters& counters);
@@ -583,6 +587,7 @@ private:
     std::uint64_t dispatchCacheVariants = 0;
     std::uint64_t dispatchCacheVariantBytes = 0;
     CapturedChunkTable dispatchCacheChunks;
+    std::unordered_set<std::uint64_t> dispatchEvictedKeys;
 
     EntryCounters entryCounters;
 

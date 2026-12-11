@@ -141,6 +141,9 @@ struct EntryCounters {
 
     std::uint64_t runsValidated = 0, runsInserted = 0, retriesEqual = 0, retriesMoved = 0;
     std::uint64_t relocationTried = 0, relocationUnreadable = 0, relocationFound = 0, relocationRefused = 0, relocationHits = 0, relocationDiffering = 0, relocationOther = 0, relocationLearned = 0, relocationVerified = 0;
+    std::uint64_t absentEvicted = 0, relocationUnlearned = 0, relocationNoAlias = 0, relocationDonorGone = 0, aliasesCleared = 0;
+    std::uint64_t learnTables = 0, learnNoWord = 0, learnLinked = 0, learnTooManyReads = 0, learnUnreadable = 0, learnReplaced = 0;
+    std::uint64_t uncachedStaged = 0, uncachedPoisoned = 0;
     double relocationUs = 0;
     double validateUs = 0;
 
