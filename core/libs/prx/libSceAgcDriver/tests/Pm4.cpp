@@ -15,6 +15,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -56,6 +57,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -402,6 +404,92 @@ void testHostCensus() {
     check(live.regions != 0 && live.outsidePrivate != 0 && live.privateResident.value_or(0) != 0, "the census of this process found no committed private memory or no resident private bytes");
 }
 
+void testFileViewResidency() {
+    using namespace AgcDriver::DriverDetail;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    const std::uint64_t arena = 0x100000000ull;
+    const std::vector<AddressRegion> regions{
+        {arena, 64 * MiB, RegionKind::Mapped, ViewSource::Section, 60 * MiB},
+        {0x7000000000ull, 100 * MiB, RegionKind::Mapped, ViewSource::DiskCache, 2 * MiB},
+        {0x7100000000ull, 50 * MiB, RegionKind::Mapped, ViewSource::DiskCache, 1 * MiB},
+        {0x7200000000ull, 300 * MiB, RegionKind::Mapped, ViewSource::Section, 200 * MiB},
+        {0x7300000000ull, 10 * MiB, RegionKind::Mapped, ViewSource::File, 4 * MiB},
+        {0x7400000000ull, 40 * MiB, RegionKind::Image, ViewSource::Unknown, 30 * MiB},
+        {0x7500000000ull, 8 * MiB, RegionKind::Private, ViewSource::Unknown, 8 * MiB},
+    };
+    const auto census = CensusOfRegions(regions, arena, 8192 * MiB);
+    const auto same = [](const ViewResidency& views, std::uint64_t count, std::uint64_t mapped, std::uint64_t resident) { return views.views == count && views.mapped == mapped && views.resident == resident; };
+    check(census.residencyKnown && same(census.diskCacheViews, 2, 150 * MiB, 3 * MiB) && same(census.arenaViews, 1, 64 * MiB, 60 * MiB) && same(census.sectionViews, 1, 300 * MiB, 200 * MiB) && same(census.fileViews, 1, 10 * MiB, 4 * MiB) && same(census.images, 1, 40 * MiB, 30 * MiB), "the census did not split the resident bytes of mapped views into shader disk cache, guest arena, sections without a file, other files and loaded images");
+    const auto line = HostCensusLine(census);
+    for (const char* part : {"(shader disk cache 3 MiB of 150 MiB in 2 views, guest arena 60 MiB of 64 MiB in 1 views, sections without a file 200 MiB of 300 MiB in 1 views, other files 4 MiB of 10 MiB in 1 views, loaded images 30 MiB of 40 MiB in 1 views)"}) {
+        check(line.find(part) != std::string::npos, (std::string("the census line lacks \"") + part + "\": " + line).c_str());
+    }
+    check(HostCensusLine(CensusOfRegions(std::vector<AddressRegion>{{0x10000ull, MiB, RegionKind::Mapped}}, arena, MiB)).find("(resident views unknown)") != std::string::npos, "the census line gave view residency without any resident figure");
+
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-file-view-" + std::to_string(static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count())));
+    std::filesystem::create_directories(directory);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{directory};
+    constexpr std::size_t FileBytes = 4 * MiB;
+    const auto file = directory / "entry";
+    {
+        std::vector<std::uint32_t> pattern(FileBytes / sizeof(std::uint32_t));
+        for (std::size_t index = 0; index < pattern.size(); ++index) pattern[index] = static_cast<std::uint32_t>(index * 2654435761u);
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(pattern.data()), static_cast<std::streamsize>(FileBytes));
+    }
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(file.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(handle != INVALID_HANDLE_VALUE, "the test file could not be opened");
+    const HANDLE mapping = CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(handle);
+    check(mapping != nullptr, "the test file could not be mapped");
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    check(view != nullptr, "the test file view could not be mapped");
+    struct Unmap {
+        const void* view;
+        ~Unmap() { UnmapViewOfFile(view); }
+    } unmap{view};
+#else
+    const int descriptor = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    check(descriptor >= 0, "the test file could not be opened");
+    void* view = mmap(nullptr, FileBytes, PROT_READ, MAP_PRIVATE, descriptor, 0);
+    close(descriptor);
+    check(view != MAP_FAILED, "the test file could not be mapped");
+    struct Unmap {
+        void* view;
+        ~Unmap() { munmap(view, 4u << 20u); }
+    } unmap{view};
+#endif
+    const std::span<const std::byte> bytes(static_cast<const std::byte*>(view), FileBytes);
+    std::uint64_t sum = 0;
+    for (std::size_t offset = 0; offset < FileBytes; offset += 4096) sum += std::to_integer<std::uint64_t>(bytes[offset]);
+    check(sum != ~std::uint64_t{0}, "the test file was not read");
+    const auto touched = TakeHostCensus(directory);
+    check(touched.residencyKnown && touched.diskCacheViews.views >= 1 && touched.diskCacheViews.resident >= FileBytes - 64 * 1024, ("the census did not find the read shader disk cache view resident: " + std::to_string(touched.diskCacheViews.resident) + " bytes in " + std::to_string(touched.diskCacheViews.views) + " views").c_str());
+    const auto before = AgcDriver::Graphics::FileBackedReleases();
+    check(AgcDriver::Graphics::ReleaseFileBackedPages(bytes.subspan(64, FileBytes - 128)) == FileBytes - 128, "a file view's pages were not released");
+    const auto after = AgcDriver::Graphics::FileBackedReleases();
+    check(after.releases == before.releases + 1 && after.bytes == before.bytes + FileBytes - 128, "a file view release was not counted");
+    const auto released = TakeHostCensus(directory);
+    check(released.diskCacheViews.resident <= 64 * 1024, ("the released file view stayed in the working set: " + std::to_string(released.diskCacheViews.resident) + " bytes").c_str());
+    check(std::to_integer<std::uint32_t>(bytes[4]) == 0xb1u && std::to_integer<std::uint32_t>(bytes[FileBytes - 4]) == (static_cast<std::uint32_t>((FileBytes / 4 - 1) * 2654435761u) & 0xffu), "a released file view did not read its file again");
+
+    std::vector<std::uint32_t> heap(FileBytes / sizeof(std::uint32_t));
+    for (std::size_t index = 0; index < heap.size(); ++index) heap[index] = static_cast<std::uint32_t>(index * 40503u + 7u);
+    check(AgcDriver::Graphics::ReleaseFileBackedPages(std::as_bytes(std::span(heap))) == 0, "private memory was released as a file view");
+    check(AgcDriver::Graphics::FileBackedReleases().refused == after.refused + 1, "a refused release of private memory was not counted");
+    for (std::size_t index = 0; index < heap.size(); ++index) check(heap[index] == static_cast<std::uint32_t>(index * 40503u + 7u), "releasing private memory as a file view changed its contents");
+    const auto sample = SampleHostMemory();
+    check(sample.sharedResidentBytes.has_value() && sample.spirvReleases == after.releases && sample.spirvReleasedBytes == after.bytes && sample.spirvReleaseRefusals == after.refused + 1, "the host memory sample did not carry the resident shared bytes and the file view releases");
+}
+
 void testHostMemoryLine() {
     using namespace AgcDriver::DriverDetail;
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
@@ -425,9 +513,13 @@ void testHostMemoryLine() {
     sample.journalLoadedBytes = 56 * MiB;
     sample.diskCacheMappedBytes = 3000 * MiB;
     sample.hostImportBytes = 1200 * MiB;
+    sample.sharedResidentBytes = 700 * MiB;
+    sample.spirvReleases = 12;
+    sample.spirvReleasedBytes = 48 * MiB;
+    sample.spirvReleaseRefusals = 3;
     check(HostMemoryRemainder(sample) == std::optional<std::int64_t>(static_cast<std::int64_t>(9000 * MiB)), "the host memory remainder is not private bytes minus guest private bytes, the two caches, the compiles in flight, the result memo and its tables and the resource plans");
     const auto line = HostMemoryLine(sample);
-    for (const char* part : {"private 20000 MiB", "working set 18000 MiB", "guest arena committed 9000 MiB private and 500 MiB mapped in 42 regions", "dispatch cache 8192 entries 700 MiB", "draw cache 100 entries 250 MiB", "compiles in flight 2 charged 50 MiB", "queue-0 commits outstanding 17", "pipeline journal loaded 56 MiB", "shader disk cache mapped 3000 MiB", "host imports 1200 MiB", "result memo 300 MiB in tables of 20 MiB", "resource plans 90 680 MiB", "remainder 9000 MiB"}) {
+    for (const char* part : {"private 20000 MiB", "working set 18000 MiB (shared or file-backed 700 MiB)", "shader disk cache mapped 3000 MiB (file views; SPIR-V taken out of the working set after module creation 48 MiB in 12 releases, 3 not file-backed)", "guest arena committed 9000 MiB private and 500 MiB mapped in 42 regions", "dispatch cache 8192 entries 700 MiB", "draw cache 100 entries 250 MiB", "compiles in flight 2 charged 50 MiB", "queue-0 commits outstanding 17", "pipeline journal loaded 56 MiB", "shader disk cache mapped 3000 MiB", "host imports 1200 MiB", "result memo 300 MiB in tables of 20 MiB", "resource plans 90 680 MiB", "remainder 9000 MiB"}) {
         check(line.find(part) != std::string::npos, (std::string("the host memory line lacks \"") + part + "\": " + line).c_str());
     }
     using AgcDriver::Graphics::ImportRelease;
@@ -4010,6 +4102,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "draw-cache-entry-limit") {
             testDrawCacheEntryLimit();
             std::puts("PM4 draw cache entry limit test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "file-view-residency") {
+            testFileViewResidency();
+            std::puts("PM4 file view residency test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "host-census") {

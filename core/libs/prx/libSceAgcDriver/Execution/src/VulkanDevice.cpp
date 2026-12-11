@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MeshWorkGroupLimits.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/SplitSelect_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
@@ -8142,6 +8143,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyLayout = state->DeviceFunction<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout");
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
     objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    if (shader.spirv.Mapped()) static_cast<void>(Graphics::ReleaseFileBackedPages(std::as_bytes(shader.spirv.Words())));
     objects->resourcesLayout = setLayout;
     const auto words = shader.spirv.Words();
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
@@ -8309,6 +8311,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     const std::string variantText = reported ? ComputeVariantText(shader) : std::string{};
     if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline variant for %zu SPIR-V words (program 0x%llx, variant %s, workgroup base %u %u %u%s)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress), variantText.c_str(), base[0], base[1], base[2], storePages ? ", store pages" : "");
     VkShaderModule module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
+    if (shader.spirv.Mapped()) static_cast<void>(Graphics::ReleaseFileBackedPages(std::as_bytes(shader.spirv.Words())));
     VkPipeline pipeline = VK_NULL_HANDLE;
     try {
         if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);

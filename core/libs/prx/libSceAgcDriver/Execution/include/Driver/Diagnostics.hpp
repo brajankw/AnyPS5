@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -215,6 +216,10 @@ struct HostMemorySample {
     std::uint64_t diskCacheMappedBytes = 0;
     std::uint64_t hostImportBytes = 0;
     std::string hostImportCensus;
+    std::optional<std::uint64_t> sharedResidentBytes;
+    std::uint64_t spirvReleases = 0;
+    std::uint64_t spirvReleasedBytes = 0;
+    std::uint64_t spirvReleaseRefusals = 0;
 };
 
 std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample);
@@ -225,12 +230,28 @@ void StartHostMemoryReporter();
 void StopHostMemoryReporter();
 
 enum class RegionKind : std::uint8_t { Private, Mapped, Image };
+enum class ViewSource : std::uint8_t { Unknown, Section, File, DiskCache };
 
 struct AddressRegion {
     std::uint64_t base = 0;
     std::uint64_t bytes = 0;
     RegionKind kind = RegionKind::Private;
+    ViewSource source = ViewSource::Unknown;
+    std::optional<std::uint64_t> resident;
 };
+
+struct ViewResidency {
+    std::uint64_t views = 0;
+    std::uint64_t mapped = 0;
+    std::uint64_t resident = 0;
+};
+
+struct ResidentSplit {
+    std::optional<std::uint64_t> privateBytes;
+    std::optional<std::uint64_t> sharedBytes;
+};
+
+ResidentSplit ReadResidentSplit();
 
 constexpr std::size_t CensusSizeClasses = 5;
 constexpr std::size_t CensusLargest = 8;
@@ -252,11 +273,18 @@ struct AddressCensus {
     std::optional<std::uint64_t> sharedResident;
     std::uint64_t graphicsPipelines = 0;
     double walkMs = 0.0;
+    bool residencyKnown = false;
+    ViewResidency arenaViews;
+    ViewResidency diskCacheViews;
+    ViewResidency sectionViews;
+    ViewResidency fileViews;
+    ViewResidency images;
 };
 
 AddressCensus CensusOfRegions(std::span<const AddressRegion> committed, std::uint64_t arenaBase, std::uint64_t arenaBytes);
 std::string HostCensusLine(const AddressCensus& census);
 AddressCensus TakeHostCensus();
+AddressCensus TakeHostCensus(const std::filesystem::path& diskCacheDirectory);
 
 class SlidingWaitBudget {
 public:

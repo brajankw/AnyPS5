@@ -36,6 +36,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
 #include "ShaderDiskCache.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -688,13 +689,13 @@ std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample) 
 
 std::string HostMemoryLine(const HostMemorySample& sample) {
     const auto mib = [](std::optional<std::uint64_t> bytes) { return bytes ? std::to_string(*bytes >> 20u) + " MiB" : std::string("unknown"); };
-    std::string line = "[host-memory] (10 s): private " + mib(sample.privateBytes) + ", working set " + mib(sample.workingSetBytes);
+    std::string line = "[host-memory] (10 s): private " + mib(sample.privateBytes) + ", working set " + mib(sample.workingSetBytes) + " (shared or file-backed " + mib(sample.sharedResidentBytes) + ")";
     line += "; guest arena committed " + mib(sample.guestPrivateBytes) + " private and " + mib(sample.guestMappedBytes) + " mapped in " + std::to_string(sample.guestRegions) + " regions";
     line += "; dispatch cache " + std::to_string(sample.dispatchEntries) + " entries " + mib(sample.dispatchBytes);
     line += ", draw cache " + std::to_string(sample.drawEntries) + " entries " + mib(sample.drawBytes);
     line += ", compiles in flight " + std::to_string(sample.compilesInFlight) + " charged " + mib(sample.compileChargedBytes);
     line += ", result memo " + mib(sample.resultMemoBytes) + " in tables of " + mib(sample.resultMemoTableBytes) + ", resource plans " + std::to_string(sample.resourcePlans) + " " + mib(sample.resourcePlanBytes);
-    line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views), host imports " + mib(sample.hostImportBytes) + " (guest memory" + (sample.hostImportCensus.empty() ? std::string() : "; " + sample.hostImportCensus) + ")";
+    line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views; SPIR-V taken out of the working set after module creation " + mib(sample.spirvReleasedBytes) + " in " + std::to_string(sample.spirvReleases) + " releases, " + std::to_string(sample.spirvReleaseRefusals) + " not file-backed), host imports " + mib(sample.hostImportBytes) + " (guest memory" + (sample.hostImportCensus.empty() ? std::string() : "; " + sample.hostImportCensus) + ")";
     const auto remainder = HostMemoryRemainder(sample);
     if (!remainder) {
         line += "; remainder unknown";
@@ -761,10 +762,54 @@ HostMemoryReporter& hostMemoryReporter() {
 
 }
 
+ResidentSplit ReadResidentSplit() {
+    ResidentSplit split;
+#ifdef _WIN32
+    struct CountersEx2 {
+        PROCESS_MEMORY_COUNTERS_EX counters;
+        SIZE_T privateWorkingSetSize;
+        ULONG64 sharedCommitUsage;
+    } counters{};
+    counters.counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0 && counters.privateWorkingSetSize != 0) {
+        split.privateBytes = counters.privateWorkingSetSize;
+        split.sharedBytes = counters.counters.WorkingSetSize > counters.privateWorkingSetSize ? counters.counters.WorkingSetSize - counters.privateWorkingSetSize : 0u;
+    }
+#else
+    if (std::FILE* status = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        std::uint64_t anonymousKb = 0, fileKb = 0, sharedKb = 0;
+        bool found = false;
+        while (std::fgets(line, sizeof(line), status) != nullptr) {
+            unsigned long long value = 0;
+            if (std::sscanf(line, "RssAnon: %llu kB", &value) == 1) {
+                anonymousKb = value;
+                found = true;
+            } else if (std::sscanf(line, "RssFile: %llu kB", &value) == 1) {
+                fileKb = value;
+            } else if (std::sscanf(line, "RssShmem: %llu kB", &value) == 1) {
+                sharedKb = value;
+            }
+        }
+        std::fclose(status);
+        if (found) {
+            split.privateBytes = anonymousKb * 1024u;
+            split.sharedBytes = (fileKb + sharedKb) * 1024u;
+        }
+    }
+#endif
+    return split;
+}
+
 HostMemorySample SampleHostMemory() {
     HostMemorySample sample;
     sample.privateBytes = ReadProcessPrivateBytes();
     sample.workingSetBytes = ReadProcessWorkingSetBytes();
+    sample.sharedResidentBytes = ReadResidentSplit().sharedBytes;
+    const auto released = Graphics::FileBackedReleases();
+    sample.spirvReleases = released.releases;
+    sample.spirvReleasedBytes = released.bytes;
+    sample.spirvReleaseRefusals = released.refused;
     const auto guest = SampleGuestArena();
     sample.guestPrivateBytes = guest.privateBytes;
     sample.guestMappedBytes = guest.mappedBytes;
@@ -799,13 +844,24 @@ AddressCensus CensusOfRegions(std::span<const AddressRegion> committed, std::uin
         const auto end = region.base + region.bytes;
         const auto inside = region.base < arenaBase + arenaBytes && end > arenaBase ? std::min(end, arenaBase + arenaBytes) - std::max(region.base, arenaBase) : 0u;
         const auto outside = region.bytes - inside;
+        if (region.resident) census.residencyKnown = true;
+        const auto note = [&](ViewResidency& views, std::uint64_t mapped) {
+            ++views.views;
+            views.mapped += mapped;
+            views.resident += region.resident.value_or(0);
+        };
         if (region.kind == RegionKind::Image) {
             census.image += region.bytes;
+            note(census.images, region.bytes);
             continue;
         }
         if (region.kind == RegionKind::Mapped) {
             census.arenaMapped += inside;
             census.outsideMapped += outside;
+            if (inside != 0) note(census.arenaViews, region.bytes);
+            else if (region.source == ViewSource::DiskCache) note(census.diskCacheViews, region.bytes);
+            else if (region.source == ViewSource::Section) note(census.sectionViews, region.bytes);
+            else note(census.fileViews, region.bytes);
             continue;
         }
         census.arenaPrivate += inside;
@@ -832,11 +888,79 @@ std::string HostCensusLine(const AddressCensus& census) {
     if (census.largestPrivate.empty()) line += " none";
     line += census.heaps ? "; " + std::to_string(*census.heaps) + " process heaps " + mib(census.heapCommitted) + " committed, " + mib(census.heapAllocated) + " allocated" : std::string("; process heaps unknown");
     line += "; resident: " + (census.privateResident ? mib(*census.privateResident) : std::string("unknown")) + " private, " + (census.sharedResident ? mib(*census.sharedResident) : std::string("unknown")) + " shared or file-backed";
+    if (census.residencyKnown) {
+        const auto views = [&](const char* name, const ViewResidency& residency) { return std::string(name) + " " + mib(residency.resident) + " of " + mib(residency.mapped) + " in " + std::to_string(residency.views) + " views"; };
+        line += " (" + views("shader disk cache", census.diskCacheViews) + ", " + views("guest arena", census.arenaViews) + ", " + views("sections without a file", census.sectionViews) + ", " + views("other files", census.fileViews) + ", " + views("loaded images", census.images) + ")";
+    } else {
+        line += " (resident views unknown)";
+    }
     line += "; graphics pipelines held " + std::to_string(census.graphicsPipelines) + "\n";
     return line;
 }
 
 AddressCensus TakeHostCensus() {
+    return TakeHostCensus(ShaderRecompiler::ShaderDiskCache::Enabled() ? ShaderRecompiler::ShaderDiskCache::EntryDirectory() : std::filesystem::path{});
+}
+
+namespace {
+
+#ifdef _WIN32
+std::wstring lowered(std::wstring text) {
+    for (auto& character : text) {
+        if (character == L'/') character = L'\\';
+        else if (character >= L'A' && character <= L'Z') character = static_cast<wchar_t>(character - L'A' + L'a');
+    }
+    return text;
+}
+
+std::wstring cacheDirectoryTail(const std::filesystem::path& directory) {
+    if (directory.empty()) return {};
+    std::error_code error;
+    auto absolute = std::filesystem::absolute(directory, error);
+    auto text = lowered((error ? directory : absolute).wstring());
+    if (text.rfind(L"\\\\?\\", 0) == 0) text.erase(0, 4);
+    if (text.size() >= 2 && text[1] == L':') text.erase(0, 2);
+    while (!text.empty() && text.back() == L'\\') text.pop_back();
+    return text.empty() ? std::wstring{} : text + L'\\';
+}
+
+ViewSource viewSource(const void* base, const std::wstring& cacheTail) {
+    wchar_t name[1024];
+    const DWORD length = K32GetMappedFileNameW(GetCurrentProcess(), const_cast<void*>(base), name, static_cast<DWORD>(std::size(name)));
+    if (length == 0) return ViewSource::Section;
+    const auto text = lowered(std::wstring(name, length));
+    return !cacheTail.empty() && text.find(cacheTail) != std::wstring::npos ? ViewSource::DiskCache : ViewSource::File;
+}
+
+std::vector<ULONG_PTR> workingSetPages() {
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof(counters);
+    std::size_t entries = (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0 ? counters.WorkingSetSize / 4096u : 0u) + 65536u;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::vector<ULONG_PTR> buffer(entries + 1u);
+        if (K32QueryWorkingSet(GetCurrentProcess(), buffer.data(), static_cast<DWORD>(std::min<std::size_t>(buffer.size() * sizeof(ULONG_PTR), 0xffffffffu)))) {
+            const auto count = std::min<std::size_t>(buffer[0], buffer.size() - 1u);
+            std::vector<ULONG_PTR> pages(buffer.begin() + 1, buffer.begin() + 1 + static_cast<std::ptrdiff_t>(count));
+            for (auto& page : pages) page >>= 12u;
+            std::sort(pages.begin(), pages.end());
+            return pages;
+        }
+        if (GetLastError() != ERROR_BAD_LENGTH) return {};
+        entries = std::max<std::size_t>(entries * 2u, static_cast<std::size_t>(buffer[0]) + 65536u);
+    }
+    return {};
+}
+#else
+ViewSource viewSource(std::string_view path, const std::string& cachePrefix) {
+    if (!cachePrefix.empty() && path.rfind(cachePrefix, 0) == 0) return ViewSource::DiskCache;
+    if (path.rfind("/memfd:", 0) == 0 || path.rfind("/dev/shm/", 0) == 0 || path.rfind("/SYSV", 0) == 0) return ViewSource::Section;
+    return ViewSource::File;
+}
+#endif
+
+}
+
+AddressCensus TakeHostCensus(const std::filesystem::path& diskCacheDirectory) {
     const auto started = std::chrono::steady_clock::now();
     std::vector<AddressRegion> committed;
     std::uint64_t arenaBase = 0, arenaBytes = 0;
@@ -848,23 +972,53 @@ AddressCensus TakeHostCensus() {
         arenaBase = base;
         arenaBytes = bytes;
     }
+    const auto cacheTail = cacheDirectoryTail(diskCacheDirectory);
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
     for (auto at = reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress); at < reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress);) {
         MEMORY_BASIC_INFORMATION info{};
         if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) == 0 || info.RegionSize == 0) break;
-        if (info.State == MEM_COMMIT) committed.push_back({reinterpret_cast<std::uintptr_t>(info.BaseAddress), info.RegionSize, info.Type == MEM_IMAGE ? RegionKind::Image : info.Type == MEM_MAPPED ? RegionKind::Mapped : RegionKind::Private});
-        at = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        const auto base = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+        if (info.State == MEM_COMMIT) {
+            AddressRegion region{base, info.RegionSize, info.Type == MEM_IMAGE ? RegionKind::Image : info.Type == MEM_MAPPED ? RegionKind::Mapped : RegionKind::Private};
+            const bool inArena = base < arenaBase + arenaBytes && base + info.RegionSize > arenaBase;
+            if (region.kind == RegionKind::Mapped && !inArena) region.source = viewSource(info.BaseAddress, cacheTail);
+            committed.push_back(region);
+        }
+        at = base + info.RegionSize;
+    }
+    if (const auto pages = workingSetPages(); !pages.empty()) {
+        for (auto& region : committed) {
+            const auto first = std::lower_bound(pages.begin(), pages.end(), static_cast<ULONG_PTR>(region.base >> 12u));
+            const auto last = std::lower_bound(first, pages.end(), static_cast<ULONG_PTR>((region.base + region.bytes + 4095u) >> 12u));
+            region.resident = static_cast<std::uint64_t>(last - first) * 4096u;
+        }
     }
 #else
-    if (std::FILE* maps = std::fopen("/proc/self/maps", "r")) {
-        char line[512];
+    std::string cachePrefix;
+    if (!diskCacheDirectory.empty()) {
+        std::error_code error;
+        const auto canonical = std::filesystem::weakly_canonical(diskCacheDirectory, error);
+        cachePrefix = (error ? diskCacheDirectory : canonical).string();
+        if (!cachePrefix.empty() && cachePrefix.back() != '/') cachePrefix += '/';
+    }
+    if (std::FILE* maps = std::fopen("/proc/self/smaps", "r")) {
+        char line[4096];
         while (std::fgets(line, sizeof(line), maps) != nullptr) {
-            unsigned long long first = 0, last = 0, offset = 0, inode = 0;
+            unsigned long long first = 0, last = 0, offset = 0, inode = 0, rss = 0;
             char permissions[8]{};
             char device[16]{};
-            if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu", &first, &last, permissions, &offset, device, &inode) != 6) continue;
-            committed.push_back({first, last - first, inode != 0 ? RegionKind::Mapped : RegionKind::Private});
+            int consumed = 0;
+            if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu%n", &first, &last, permissions, &offset, device, &inode, &consumed) == 6) {
+                std::string_view path(line + consumed);
+                while (!path.empty() && (path.front() == ' ' || path.front() == '\t')) path.remove_prefix(1);
+                while (!path.empty() && (path.back() == '\n' || path.back() == ' ')) path.remove_suffix(1);
+                AddressRegion region{first, last - first, inode != 0 ? RegionKind::Mapped : RegionKind::Private};
+                if (region.kind == RegionKind::Mapped) region.source = viewSource(path, cachePrefix);
+                committed.push_back(region);
+            } else if (!committed.empty() && std::sscanf(line, "Rss: %llu kB", &rss) == 1) {
+                committed.back().resident = static_cast<std::uint64_t>(rss) * 1024u;
+            }
         }
         std::fclose(maps);
     }
@@ -886,34 +1040,10 @@ AddressCensus TakeHostCensus() {
         census.heapCommitted = committedBytes;
         census.heapAllocated = allocatedBytes;
     }
-    struct CountersEx2 {
-        PROCESS_MEMORY_COUNTERS_EX counters;
-        SIZE_T privateWorkingSetSize;
-        ULONG64 sharedCommitUsage;
-    } counters{};
-    counters.counters.cb = sizeof(counters);
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0 && counters.privateWorkingSetSize != 0) {
-        census.privateResident = counters.privateWorkingSetSize;
-        census.sharedResident = counters.counters.WorkingSetSize > counters.privateWorkingSetSize ? counters.counters.WorkingSetSize - counters.privateWorkingSetSize : 0u;
-    }
-#else
-    if (std::FILE* status = std::fopen("/proc/self/status", "r")) {
-        char line[256];
-        std::uint64_t anonymousKb = 0, fileKb = 0, sharedKb = 0;
-        bool found = false;
-        while (std::fgets(line, sizeof(line), status) != nullptr) {
-            unsigned long long value = 0;
-            if (std::sscanf(line, "RssAnon: %llu kB", &value) == 1) { anonymousKb = value; found = true; }
-            else if (std::sscanf(line, "RssFile: %llu kB", &value) == 1) fileKb = value;
-            else if (std::sscanf(line, "RssShmem: %llu kB", &value) == 1) sharedKb = value;
-        }
-        std::fclose(status);
-        if (found) {
-            census.privateResident = anonymousKb * 1024u;
-            census.sharedResident = (fileKb + sharedKb) * 1024u;
-        }
-    }
 #endif
+    const auto resident = ReadResidentSplit();
+    census.privateResident = resident.privateBytes;
+    census.sharedResident = resident.sharedBytes;
     const auto store = Graphics::PipelineStoreTotals();
     census.graphicsPipelines = store.cached > store.evicted ? store.cached - store.evicted : 0u;
     census.walkMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
