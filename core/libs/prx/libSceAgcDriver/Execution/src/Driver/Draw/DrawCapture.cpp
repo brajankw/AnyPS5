@@ -403,9 +403,10 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             if (traceDrawCache() && entry != nullptr && matched[i] == nullptr && i < entry->stages.size()) {
                 const auto& variants = entry->stages[i];
                 const auto front = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == variant->pushOffset; });
-                if (front != variants.end() && (*front)->runs == variant->runs && (*front)->words.size() == variant->words.size()) {
+                if (front != variants.end() && (*front)->runs == variant->runs && CapturedWordCount(**front) == variant->words.size()) {
                     ++differingSameRuns;
-                    for (std::size_t w = 0; w < variant->words.size(); ++w) differingWords += (*front)->words[w] != variant->words[w] ? 1u : 0u;
+                    const auto keptWords = CapturedWords(**front);
+                    for (std::size_t w = 0; w < variant->words.size(); ++w) differingWords += keptWords[w] != variant->words[w] ? 1u : 0u;
                 } else if (front != variants.end()) {
                     ++differingRunsChanged;
                 }
@@ -430,7 +431,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                 return true;
             };
             if (verifyHit && matched[i] != nullptr) {
-                const auto& words = stageData[i].compiled != nullptr ? stageData[i].words : matched[i]->words;
+                const auto words = stageData[i].compiled != nullptr ? stageData[i].words : CapturedWords(*matched[i]);
                 const auto& compiled = stageData[i].compiled != nullptr ? *stageData[i].compiled : *matched[i]->compiled;
                 if (!sameContent(*matched[i], words, *variant) || !sameForwardedWords(compiled, *variant->compiled, programs[i].hiddenUserWords)) {
                     ++mismatches;
@@ -443,6 +444,13 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                 if (!captureStable(stageCapture.regions)) {
                     ++unstable;
                     continue;
+                }
+            }
+            if (DrawCacheSharedPages() && variant->linking == nullptr) {
+                ShareCapturedWords(*variant);
+                if (!variant->chunks.empty()) {
+                    std::lock_guard cacheLock(drawCacheMutex);
+                    static_cast<void>(internDrawChunks(*variant));
                 }
             }
             fresh[i] = std::move(variant);

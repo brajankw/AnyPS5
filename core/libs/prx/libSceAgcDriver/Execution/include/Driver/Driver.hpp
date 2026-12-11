@@ -159,6 +159,14 @@ public:
     };
     DispatchCacheFootprint DispatchCacheSize();
     DispatchCacheFootprint DrawCacheSize();
+    struct DrawChunkFootprint {
+        std::uint64_t chunks = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t references = 0;
+        std::uint64_t referencedBytes = 0;
+    };
+    DrawChunkFootprint DrawCacheChunks();
+    static bool DrawCacheSharedPages();
     static std::uint64_t DispatchCacheBytes();
     static std::size_t DrawCacheEntries();
     static std::size_t DrawKeySightingKeys();
@@ -272,6 +280,7 @@ private:
     void promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks, std::span<const std::shared_ptr<DispatchVariant>> matched);
     void trimDrawCache();
     void accountDrawVariant(const DispatchVariant& variant, bool added);
+    std::uint64_t internDrawChunks(DispatchVariant& variant);
     void insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape = 0, bool replaceShape = false);
     bool admitDrawKey(std::uint64_t key, std::uint64_t shape);
     void eraseDrawEntry(std::uint64_t key, const std::shared_ptr<DrawEntry>& expected);
@@ -584,6 +593,12 @@ private:
 
     std::unordered_map<std::uint64_t, std::shared_ptr<DrawEntry>> drawCache;
     std::unordered_map<const ShaderRecompiler::RecompileResult*, std::size_t> drawCacheResultReferences;
+    struct DrawChunkReference {
+        std::shared_ptr<const CapturedChunk> chunk;
+        std::uint64_t references = 0;
+    };
+    std::unordered_map<std::uint64_t, std::vector<DrawChunkReference>> drawCacheChunks;
+    DrawChunkFootprint drawChunkFootprint;
     std::unordered_map<std::uint64_t, std::uint64_t> drawShapes;
     std::unordered_set<std::uint64_t> traceShapes, traceKeysSeen, traceKeysEvicted;
     std::list<std::uint64_t> drawOrder;

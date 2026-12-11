@@ -42,6 +42,16 @@ inline bool CaptureRegisteredViewsCurrent(std::span<const ShaderRecompiler::Regi
 
 inline constexpr std::size_t MaxDispatchVariants = 8;
 
+struct CapturedChunk {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    std::vector<std::uint32_t> words;
+    std::uint64_t hash = 0;
+};
+
+std::uint64_t CapturedChunkBytes(const CapturedChunk& chunk);
+bool SameCapturedChunk(const CapturedChunk& left, const CapturedChunk& right);
+std::vector<std::shared_ptr<const CapturedChunk>> ChunkCapturedRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::uint32_t> words);
+
 struct DispatchVariant {
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
@@ -82,7 +92,13 @@ struct DispatchVariant {
     std::vector<ShaderRecompiler::MemoryRegion> captured;
     std::vector<std::pair<std::uint64_t, std::size_t>> spans;
     std::atomic<std::uint64_t> generation{0};
+    std::vector<std::shared_ptr<const CapturedChunk>> chunks;
 };
+
+std::size_t CapturedWordCount(const DispatchVariant& variant);
+std::vector<std::uint32_t> CapturedWords(const DispatchVariant& variant);
+void ShareCapturedWords(DispatchVariant& variant);
+bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right);
 
 struct UserWordMove {
     std::uint32_t index, from, to;
