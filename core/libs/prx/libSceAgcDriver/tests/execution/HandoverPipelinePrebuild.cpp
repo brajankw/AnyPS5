@@ -309,6 +309,7 @@ std::uint64_t BuiltAtUse() {
     const auto after = Since(before);
     std::cout << Describe(after) << '\n';
     Require(after.requested == 0 && after.constructedForRequests == 0 && after.createdAtUse == Count, "with the hand-over switched off each pipeline is built at use: " + Describe(after));
+    Require(after.createdLocked == 0, "a pipeline the committer builds at use was built under the GPU mutex, holding every other queue behind its compile: " + Describe(after));
     return CheckPixels(draws);
 }
 
