@@ -437,6 +437,7 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                     ++mismatches;
                     static std::atomic<std::uint64_t> reports{0};
                     if (reports.fetch_add(1) < 20) std::fprintf(stderr, "[draw-cache] verify: stage %zu (program 0x%llx) of a hit captured differently: %zu runs / %zu words matched, %zu / %zu fresh\n", i, static_cast<unsigned long long>(programs[i].binary.codeAddress), matched[i]->runs.size(), words.size(), variant->runs.size(), variant->words.size());
+                    if (verifyDrawRelocation()) throw std::runtime_error("APS5_VERIFY_DRAW_RELOCATION: stage " + std::to_string(i) + " of a relocated draw-cache hit captured differently when built in full");
                 }
             }
             if (insertCompare()) {

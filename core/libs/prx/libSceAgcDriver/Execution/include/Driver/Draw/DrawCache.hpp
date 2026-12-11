@@ -162,9 +162,16 @@ struct DrawUserPatch {
     std::uint32_t index, value;
 };
 
+struct DrawAliasRecipe {
+    std::uint64_t shape = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> words;
+    std::uint64_t tail = 0;
+};
+
 struct DrawRelocationPending {
     std::uint64_t key = 0, alias = 0, identity = 0;
     std::weak_ptr<const DrawEntry> donor;
+    std::shared_ptr<const DrawAliasRecipe> recipe;
 };
 
 struct DrawRelocationTrial {
@@ -175,6 +182,8 @@ struct DrawRelocationTrial {
 
 struct DrawRelocationCounters {
     std::uint64_t lookups = 0, donors = 0, refused = 0, hits = 0, evicted = 0;
+    std::uint64_t aliasesFiled = 0, admittedFirstSight = 0, aliasMissing = 0, donorGone = 0, noMoves = 0, verified = 0;
+    double us = 0;
 };
 
 bool DecodeProgramsCurrent(const DrawDecode& decode, const ShaderRegistry& registry);

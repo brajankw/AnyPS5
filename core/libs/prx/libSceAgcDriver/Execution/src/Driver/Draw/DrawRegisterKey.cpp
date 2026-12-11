@@ -140,28 +140,42 @@ std::uint64_t Driver::drawIdentityKey(const QueueState& queue, const ShaderRegis
     return key == 0 ? 1 : key;
 }
 
-std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t deviceSerial, std::uint64_t* shape, std::array<std::uint64_t, 5>* components, const DrawRelocation* relocation, std::uint64_t* alias) {
-    const bool aliased = alias != nullptr && relocation != nullptr && !relocation->words.empty();
-    bool readable = true;
+std::uint64_t Driver::drawAliasKey(const DrawAliasRecipe& recipe, const DrawRelocation& relocation, bool& readable) {
     std::uint64_t other = 0x6c62272e07bb0142ull;
     const auto mixOther = [&](std::uint64_t value) {
         other ^= value;
         other *= 0x100000001b3ull;
     };
+    mixOther(recipe.shape);
+    for (const auto& [offset, value] : recipe.words) {
+        mixOther(offset);
+        const auto word = std::find_if(relocation.words.begin(), relocation.words.end(), [&](const RelocatableUserWord& candidate) { return candidate.reg == offset; });
+        mixOther(word != relocation.words.end() ? relocatedContentKey(*word, value, readable) : value);
+    }
+    mixOther(recipe.tail);
+    return other == 0 ? 1 : other;
+}
+
+std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t deviceSerial, std::uint64_t* shape, std::array<std::uint64_t, 5>* components, const DrawRelocation* relocation, std::uint64_t* alias, DrawAliasRecipe* recipe) {
+    const bool aliased = alias != nullptr && relocation != nullptr && !relocation->words.empty();
+    const bool recorded = aliased || recipe != nullptr;
     static const bool allUserWords = std::getenv("APS5_DRAW_KEY_ALL_USER_WORDS") != nullptr;
     static const bool verify = std::getenv("APS5_VERIFY_REGISTER_KEYS") != nullptr;
     std::uint64_t shapeKey = 0;
     RegisterStateKeyParts parts;
     auto key = RegisterStateKey(queue, allUserWords, true, &shapeKey, components != nullptr ? &parts : nullptr);
     if (verify && key != RegisterStateKey(queue, allUserWords, false)) throw std::runtime_error("incremental register fingerprint disagrees with full state");
-    if (aliased) {
-        mixOther(shapeKey);
-        forEachKeyedUserWord(queue, allUserWords, [&](std::uint32_t offset, std::uint32_t value) {
-            mixOther(offset);
-            const auto word = std::find_if(relocation->words.begin(), relocation->words.end(), [&](const RelocatableUserWord& candidate) { return candidate.reg == offset; });
-            mixOther(word != relocation->words.end() ? relocatedContentKey(*word, value, readable) : value);
-        });
-        mixOther(deviceSerial);
+    DrawAliasRecipe local;
+    auto& made = recipe != nullptr ? *recipe : local;
+    std::uint64_t tail = 0x84222325cbf29ce4ull;
+    const auto mixTail = [&](std::uint64_t value) {
+        tail ^= value;
+        tail *= 0x100000001b3ull;
+    };
+    if (recorded) {
+        made.shape = shapeKey;
+        made.words.clear();
+        forEachKeyedUserWord(queue, allUserWords, [&](std::uint32_t offset, std::uint32_t value) { made.words.emplace_back(offset, value); });
     }
     const auto mix = [&](std::uint64_t value) {
         key ^= value;
@@ -177,8 +191,10 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
         (*components)[4] = DrawShaderSetKey(queue, registry);
     }
     mix(deviceSerial);
-    mix(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
-    if (aliased) mixOther(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
+    mixTail(deviceSerial);
+    const auto extent = queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u;
+    mix(extent);
+    mixTail(extent);
     for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
         const auto low = queue.shader.find(base);
         const auto high = queue.shader.find(base + 1);
@@ -195,13 +211,18 @@ std::uint64_t Driver::drawRegisterKey(const QueueState& queue, const ShaderRegis
         --it;
         for (const auto& snapshot : it->second) mix(reinterpret_cast<std::uintptr_t>(snapshot.get()));
         mix(address - it->first);
-        if (aliased) {
-            for (const auto& snapshot : it->second) mixOther(reinterpret_cast<std::uintptr_t>(snapshot.get()));
-            mixOther(address - it->first);
+        if (recorded) {
+            for (const auto& snapshot : it->second) mixTail(reinterpret_cast<std::uintptr_t>(snapshot.get()));
+            mixTail(address - it->first);
         }
     }
     if (shape != nullptr) *shape = shapeKey;
-    if (aliased && readable) *alias = other == 0 ? 1 : other;
+    if (recorded) made.tail = tail;
+    if (aliased) {
+        bool readable = true;
+        const auto computed = drawAliasKey(made, *relocation, readable);
+        if (readable) *alias = computed;
+    }
     return key;
 }
 

@@ -28,6 +28,16 @@ std::uint64_t AlignedWord(std::uint32_t word) {
 
 }
 
+bool Driver::drawEarlyAlias() {
+    static const bool enabled = std::getenv("APS5_NO_DRAW_EARLY_ALIAS") == nullptr;
+    return enabled;
+}
+
+bool Driver::verifyDrawRelocation() {
+    static const bool verify = std::getenv("APS5_VERIFY_DRAW_RELOCATION") != nullptr;
+    return verify;
+}
+
 bool Driver::drawRelocationEnabled() {
     static const bool enabled = std::getenv("APS5_NO_DRAW_RELOCATION") == nullptr;
     return enabled;
@@ -300,18 +310,33 @@ void Driver::learnPendingRelocation() {
         std::sort(shape->words.begin(), shape->words.end(), [](const RelocatableUserWord& a, const RelocatableUserWord& b) { return a.reg < b.reg; });
         drawRelocations[pending.identity] = std::move(shape);
     }
-    if (pending.alias == 0) return;
+    auto alias = pending.alias;
+    if (alias == 0 && pending.recipe != nullptr && drawEarlyAlias()) {
+        if (const auto learnedShape = drawRelocations.find(pending.identity); learnedShape != drawRelocations.end() && !learnedShape->second->words.empty()) {
+            bool readable = true;
+            const auto computed = drawAliasKey(*pending.recipe, *learnedShape->second, readable);
+            if (readable) {
+                alias = computed;
+                ++drawRelocationCounters.aliasesFiled;
+            }
+        }
+    }
+    if (alias == 0) return;
     if (drawAliases.size() >= MaxAliases) drawRelocationCounters.evicted += dropEveryOther(drawAliases);
-    drawAliases[pending.alias] = pending.key;
+    drawAliases[alias] = pending.key;
 }
 
 void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std::shared_ptr<DrawEntry>& entry, std::shared_ptr<const DrawDecode>& decode, std::vector<DrawUserPatch>& patches) {
     auto& counters = drawRelocationCounters;
     ++counters.lookups;
     const auto found = drawAliases.find(alias);
-    if (found == drawAliases.end()) return;
+    if (found == drawAliases.end()) {
+        ++counters.aliasMissing;
+        return;
+    }
     const auto cached = drawCache.find(found->second);
     if (cached == drawCache.end()) {
+        ++counters.donorGone;
         drawAliases.erase(found);
         return;
     }
@@ -331,7 +356,10 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             if (current != program.userData[index]) moves.push_back({i, index, program.userData[index], current});
         }
     }
-    if (moves.empty()) return;
+    if (moves.empty()) {
+        ++counters.noMoves;
+        return;
+    }
     ++counters.donors;
     auto relocated = std::make_shared<DrawEntry>();
     relocated->decode = donor->decode;
@@ -385,7 +413,8 @@ void Driver::patchForwardedWord(ShaderRecompiler::RecompileResult& result, std::
 
 void Driver::reportDrawRelocation() {
     auto& counters = drawRelocationCounters;
-    AgcDriver::ProfilePrint_nid_no_patch("[draw-relocate] %llu alias lookups: %llu donors with moved user words, %llu refusals, %llu hits through a relocated entry; %zu shader sets learned, %zu aliases held (%llu dropped at the limit)\n", static_cast<unsigned long long>(counters.lookups), static_cast<unsigned long long>(counters.donors), static_cast<unsigned long long>(counters.refused), static_cast<unsigned long long>(counters.hits), drawRelocations.size(), drawAliases.size(), static_cast<unsigned long long>(counters.evicted));
+    const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    AgcDriver::ProfilePrint_nid_no_patch("[draw-relocate] (10 s) %llu alias lookups in %.1f us each: %llu found by content (donors with moved user words), %llu missed (no alias filed %llu, donor evicted %llu, no word moved %llu), %llu stage variants refused, %llu hits through a relocated entry, %llu relocated hits built again and compared; %llu aliases filed at insert, %llu draws admitted at first sight; %zu shader sets learned, %zu aliases held (%llu dropped at the limit)%s\n", count(counters.lookups), counters.lookups != 0 ? counters.us / static_cast<double>(counters.lookups) : 0.0, count(counters.donors), count(counters.aliasMissing + counters.donorGone + counters.noMoves), count(counters.aliasMissing), count(counters.donorGone), count(counters.noMoves), count(counters.refused), count(counters.hits), count(counters.verified), count(counters.aliasesFiled), count(counters.admittedFirstSight), drawRelocations.size(), drawAliases.size(), count(counters.evicted), drawEarlyAlias() ? "" : "; early aliases off (APS5_NO_DRAW_EARLY_ALIAS)");
     counters = {};
 }
 

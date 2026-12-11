@@ -241,7 +241,7 @@ struct EntryBackoff {
     std::uint64_t usefulAtWindow = 0;
     bool backingOff = false;
 
-    bool use(std::uint64_t useful) {
+    bool use(std::uint64_t useful, std::uint64_t identity) {
         ++draws;
         if (draws - windowStart >= Window) {
             const auto measured = backingOff ? probes : draws - windowStart;
@@ -250,7 +250,8 @@ struct EntryBackoff {
             windowStart = draws;
             probes = 0;
         }
-        if (backingOff && draws % ProbeEvery != 0) return false;
+        const auto sample = identity != 0 ? (identity * 0x9e3779b97f4a7c15ull) >> 60u : draws;
+        if (backingOff && sample % ProbeEvery != 0) return false;
         ++probes;
         return true;
     }
@@ -258,16 +259,25 @@ struct EntryBackoff {
 
 }
 
-bool Driver::drawEntriesThisDraw() {
+bool Driver::drawEntriesThisDraw(std::uint64_t identity, bool learned) {
     static std::mutex mutex;
     static EntryBackoff backoff;
     std::lock_guard lock(mutex);
-    return backoff.use(drawCacheUseful().load(std::memory_order_relaxed));
+    if (!drawEarlyAlias()) return backoff.use(drawCacheUseful().load(std::memory_order_relaxed), 0);
+    if (learned) return true;
+    return backoff.use(drawCacheUseful().load(std::memory_order_relaxed), identity == 0 ? 0 : identity | 1u);
 }
 
 bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     std::lock_guard cacheLock(drawCacheMutex);
     if (drawCache.contains(key)) return true;
+    if (const auto& early = drawRelocationPending; drawEarlyAlias() && early.key == key && early.identity != 0 && early.recipe != nullptr) {
+        const auto trial = drawRelocationTrials.find(early.identity);
+        if (const auto learned = drawRelocations.find(early.identity); learned != drawRelocations.end() && !learned->second->words.empty() && (trial == drawRelocationTrials.end() || trial->second.idle == 0)) {
+            ++drawRelocationCounters.admittedFirstSight;
+            return true;
+        }
+    }
     if (!drawKeySightings) drawKeySightings.emplace(DrawKeySightingKeys());
     bool seen = drawKeySightings->SeenBefore(key);
     const auto& pending = drawRelocationPending;

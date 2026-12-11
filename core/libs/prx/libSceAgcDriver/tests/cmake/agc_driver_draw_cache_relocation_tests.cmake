@@ -14,7 +14,18 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_draw_cache_relocation_recipe_verify_draw_pipeline COMMAND agc_driver_draw_cache_relocation_tests)
     set_tests_properties(agc_driver_draw_cache_relocation_recipe_verify_draw_pipeline PROPERTIES
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_VERIFY_DRAW_RECIPE=1;APS5_DRAW_PIPELINE=1;APS5_PIPELINED_DRAWS=32;APS5_PIPELINE_DISPATCH=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    add_test(NAME agc_driver_draw_cache_relocation_frames COMMAND agc_driver_draw_cache_relocation_tests --frames)
+    add_test(NAME agc_driver_draw_cache_relocation_frames_verify COMMAND agc_driver_draw_cache_relocation_tests --frames)
+    add_test(NAME agc_driver_draw_cache_relocation_legacy COMMAND agc_driver_draw_cache_relocation_tests)
+    set_tests_properties(agc_driver_draw_cache_relocation_frames PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=0" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_draw_cache_relocation_frames_verify PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=0;APS5_VERIFY_DRAW_RELOCATION=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    set_tests_properties(agc_driver_draw_cache_relocation_legacy PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PIPELINED_DRAWS=0;APS5_NO_DRAW_EARLY_ALIAS=1" SKIP_RETURN_CODE 77 TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
+        set_tests_properties(agc_driver_draw_cache_relocation_frames agc_driver_draw_cache_relocation_frames_verify agc_driver_draw_cache_relocation_legacy PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(agc_driver_draw_cache_relocation_recipe_inputs agc_driver_draw_cache_relocation_recipe_verify agc_driver_draw_cache_relocation_recipe_verify_draw_pipeline agc_driver_draw_cache_relocation_evicted agc_driver_draw_cache_relocation_kept PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
