@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "Recompiler.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -81,27 +83,45 @@ int CheckFailingHelperReason(const char* self) {
 int CheckSilentHelperRunsOnceMore(const char* self) {
     const auto helper = std::filesystem::absolute(self);
     unsigned waits = 0;
+    bool room = true;
+    std::vector<std::string> lines;
     const auto run = [&](const char* mode, unsigned& runs, std::string& error) {
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-retry-" + std::string(mode) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(directory);
         const auto capture = directory / "capture.aps5cp";
         std::ofstream(capture, std::ios::binary) << mode << '\n';
         waits = 0;
-        const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs, {}, [&] { ++waits; });
+        lines.clear();
+        const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs, {}, [&] {
+            ++waits;
+            if (waits == 2) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return room;
+        }, "0x1234 (5 SPIR-V words)", [&](const std::string& line) { lines.push_back(line); });
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
         return ran;
     };
+    const auto logged = [&](std::string_view text) {
+        return std::ranges::any_of(lines, [&](const std::string& line) { return line.find("0x1234 (5 SPIR-V words)") != std::string::npos && line.find(text) != std::string::npos; });
+    };
     unsigned runs = 0;
     std::string error;
     bool ran = run("silent-once", runs, error);
-    Require(waits == 1, "a helper that ended silently was not held until host memory had room before its second run (" + std::to_string(waits) + " waits)");
+    Require(waits == 2, "a helper was not held until host memory had room before each of its runs (" + std::to_string(waits) + " waits for 2 runs)");
     Require(ran && runs == 2, "a helper that exited with code 1 and nothing of its own was not run once more (" + std::to_string(runs) + " runs): " + error);
+    Require(std::ranges::any_of(lines, [](const std::string& line) {
+        const auto at = line.find("the helper's second run starts after waiting ");
+        return line.find("0x1234 (5 SPIR-V words)") != std::string::npos && at != std::string::npos && std::strtoll(line.c_str() + at + std::strlen("the helper's second run starts after waiting "), nullptr, 10) >= 20;
+    }), "the log does not say when the helper's second run started and how long it waited for host memory");
+    Require(!logged("the helper starts"), "the log reported a wait before a first run that did not wait");
     ran = run("silent", runs, error);
     Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
     ran = run("message-once", runs, error);
-    Require(waits == 0, "a helper that printed its own error waited for host memory");
+    Require(waits == 1, "a helper that printed its own error waited for host memory a second time (" + std::to_string(waits) + " waits)");
     Require(!ran && runs == 1, "a helper that printed its own error was run once more (" + std::to_string(runs) + " runs): " + error);
+    room = false;
+    ran = run("silent-once", runs, error);
+    Require(ran && runs == 2 && logged("the helper starts after waiting") && logged("still had no room"), "a helper that started without host memory room was not reported as starting anyway");
     std::cout << "compute compile helper runs once more after a silent exit\n";
     return 0;
 }

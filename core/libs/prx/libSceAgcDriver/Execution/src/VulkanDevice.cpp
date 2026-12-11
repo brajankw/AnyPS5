@@ -4106,11 +4106,22 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<void()>& beforeSecondRun) {
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<bool()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log) {
+    const auto say = [&](const std::string& line) {
+        if (log) log(line);
+        else std::fprintf(stderr, "%s\n", line.c_str());
+    };
+    const std::string name = label.empty() ? std::string("a compute build") : std::string(label);
     runs = 0;
     std::string first;
     for (;;) {
         ++runs;
+        const auto waitStarted = std::chrono::steady_clock::now();
+        const bool room = !awaitRoom || awaitRoom();
+        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
+        const auto held = " after waiting " + std::to_string(waited) + " ms for host memory" + (room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
+        if (runs == 2) say("[compute-helper] " + name + ": the helper's second run starts" + held);
+        else if (waited > 0 || !room) say("[compute-helper] " + name + ": the helper starts" + held);
         std::error_code ignored;
         std::filesystem::remove(cacheOutPath, ignored);
         if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe)) return true;
@@ -4120,8 +4131,7 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
             return false;
         }
         first = error;
-        std::fprintf(stderr, "[compute-helper] %s; the helper said nothing of its own, so it runs once more, when host memory has room again, before the build falls back to an in-process compile\n", error.c_str());
-        if (beforeSecondRun) beforeSecondRun();
+        say("[compute-helper] " + name + ": " + error + "; the helper said nothing of its own, so it runs once more, when host memory has room again, before the build falls back to an in-process compile");
     }
 }
 
@@ -8226,10 +8236,12 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, words] { return ComputeHelperSlotLimit(configuredJobs, words); });
                     static_cast<void>(PipelineCompileMemory().Compile(spirvBytes, "compute compile helper", [&] {
                         unsigned runs = 0;
+                        char label[96];
+                        std::snprintf(label, sizeof(label), "0x%llx (%zu SPIR-V words)", static_cast<unsigned long long>(programAddress), shader.spirv.size());
                         ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [](std::uint64_t used) { PipelineCompileMemory().NoteUsed(used); }, [] {
                             PipelineCompileMemory().NoteUsed(0);
-                            if (!PipelineCompileMemory().AwaitRoom(ComputeCompileHelperRetryWait)) std::fprintf(stderr, "[compute-helper] host memory had no room after %lld s; the helper runs once more anyway\n", static_cast<long long>(ComputeCompileHelperRetryWait.count()));
-                        });
+                            return PipelineCompileMemory().AwaitRoom(ComputeCompileHelperRetryWait);
+                        }, label);
                         return VK_SUCCESS;
                     }));
                 }
