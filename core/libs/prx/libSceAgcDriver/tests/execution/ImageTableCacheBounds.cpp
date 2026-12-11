@@ -347,16 +347,24 @@ void TableMemo(const GuestBlock& block) {
     const auto first = run(1);
     const auto before = ShaderRecompiler::ResultMemoTotals();
     std::vector<std::vector<std::uint8_t>> moved;
+    const auto started = std::chrono::steady_clock::now();
     for (std::size_t slot = 2; slot <= Moves + 1u; ++slot) moved.push_back(run(slot));
+    const auto movedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     const auto after = ShaderRecompiler::ResultMemoTotals();
     const auto patched = after.patched - before.patched;
     const auto tables = after.tablePatches - before.tablePatches;
     const auto misses = after.misses - before.misses;
-    const auto counts = std::to_string(patched) + " patched (" + std::to_string(tables) + " rebuilding their tables), " + std::to_string(misses) + " misses, " + std::to_string(after.hits - before.hits) + " hits, " + std::to_string(after.mismatches - before.mismatches) + " patch mismatches";
-    std::printf("image table memo (%s): %s\n", masked ? "tables masked" : "tables exact", counts.c_str());
+    const auto changed = [&](ShaderRecompiler::ResultMemoChange component) { return after.changed[static_cast<std::size_t>(component)] - before.changed[static_cast<std::size_t>(component)]; };
+    const auto tableMisses = changed(ShaderRecompiler::ResultMemoChange::TableContents) + changed(ShaderRecompiler::ResultMemoChange::TablePositions);
+    const auto counts = std::to_string(patched) + " patched (" + std::to_string(tables) + " rebuilding their tables), " + std::to_string(misses) + " misses (" + std::to_string(changed(ShaderRecompiler::ResultMemoChange::TableContents)) + " with other table contents, " + std::to_string(changed(ShaderRecompiler::ResultMemoChange::TablePositions)) + " with moved tables, " + std::to_string(after.tablesOnly - before.tablesOnly) + " only in their tables, " + std::to_string(after.firstOfVariant - before.firstOfVariant) + " first of their variant), " + std::to_string(after.hits - before.hits) + " hits, " + std::to_string(after.mismatches - before.mismatches) + " patch mismatches";
+    const auto populateMs = static_cast<double>(after.populateNanoseconds - before.populateNanoseconds) / 1e6;
+    const auto patchMs = static_cast<double>(after.patchNanoseconds - before.patchNanoseconds) / 1e6;
+    const auto tableMs = static_cast<double>(after.tableNanoseconds - before.tableNanoseconds) / 1e6;
+    std::printf("image table memo (%s): %s; the %zu dispatches through moved tables took %.1f ms, of it materializing %.2f ms (tables resolved %.2f ms) and patching %.2f ms\n", masked ? "tables masked" : "tables exact", counts.c_str(), Moves, movedMs, populateMs, tableMs, patchMs);
     Require(after.mismatches == before.mismatches, "image table memo: a patched result differs from materializing it in full: " + counts);
     if (masked) Require(tables == Moves && patched >= Moves, "image table memo: dispatches whose table moved were not served by patching a result: " + counts);
-    else Require(tables == 0u && misses >= Moves, "image table memo: with APS5_NO_MASKED_TABLE_MEMO a dispatch whose table moved was patched: " + counts);
+    else Require(tables == 0u && misses >= Moves && tableMisses >= Moves, "image table memo: with APS5_NO_MASKED_TABLE_MEMO a dispatch whose table moved was patched, or its miss was not counted as a table change: " + counts);
+    if (masked) Require(tableMisses == 0u, "image table memo: a dispatch whose table moved was still counted as a miss: " + counts);
     for (std::size_t index = 0; index < moved.size(); ++index) {
         Require(moved[index] != first, "image table memo: the dispatch through the table moved by " + std::to_string(index + 1u) + " records wrote what the first table holds");
         Require(std::ranges::any_of(moved[index], [](std::uint8_t byte) { return byte != 0u; }), "image table memo: the dispatch through the moved table wrote nothing");

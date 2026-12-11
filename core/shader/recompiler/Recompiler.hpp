@@ -1070,12 +1070,23 @@ struct MeshOutputBudget {
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
 void SetResultMemoBudget(std::uint64_t bytes);
+enum class ResultMemoChange : std::size_t { Buffers, Images, Samplers, RegisteredViews, SrtAndUserData, UniformFill, TableContents, TablePositions, StageInputs, Count };
 struct ResultMemoCounts {
     std::uint64_t hits = 0;
     std::uint64_t patched = 0;
     std::uint64_t misses = 0;
     std::uint64_t tablePatches = 0;
     std::uint64_t mismatches = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(ResultMemoChange::Count)> changed{};
+    std::uint64_t firstOfVariant = 0;
+    std::uint64_t unchanged = 0;
+    std::uint64_t tablesOnly = 0;
+    std::uint64_t unpatchable = 0;
+    std::uint64_t plansBuilt = 0;
+    std::uint64_t modulesBuilt = 0;
+    std::uint64_t populateNanoseconds = 0;
+    std::uint64_t patchNanoseconds = 0;
+    std::uint64_t tableNanoseconds = 0;
 };
 [[nodiscard]] ResultMemoCounts ResultMemoTotals();
 [[nodiscard]] std::uint64_t ResultMemoBytes();

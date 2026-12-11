@@ -512,6 +512,18 @@ struct MemoPatch {
     bool valid = false;
 };
 
+using SnapshotComponents = std::array<std::uint64_t, static_cast<std::size_t>(ResultMemoChange::Count)>;
+
+struct MaterializeWork {
+    std::uint64_t planNanoseconds = 0;
+    std::uint64_t moduleNanoseconds = 0;
+    std::uint64_t tableNanoseconds = 0;
+    std::uint64_t bindingNanoseconds = 0;
+    std::uint64_t bindlessNanoseconds = 0;
+    bool planBuilt = false;
+    bool moduleBuilt = false;
+};
+
 struct ResultMemoEntry {
     std::uint64_t variantId = 0;
     std::uint64_t hash = 0;
@@ -529,6 +541,7 @@ struct EmissionFailure {
 };
 
 constexpr std::size_t ResultMemoSets = 64;
+constexpr std::size_t MissComponentsPerSource = 16;
 constexpr std::size_t ResultMemoWays = 16;
 std::atomic<std::uint64_t>& resultMemoTableBytes() {
     static std::atomic<std::uint64_t> bytes{0};
@@ -572,6 +585,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
+    std::vector<std::pair<std::uint64_t, SnapshotComponents>> missComponents;
 };
 
 namespace {
@@ -1582,7 +1596,7 @@ SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std
     return {entry->module, std::move(built)};
 }
 
-std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats) {
+std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& variant, const ResourceSnapshot& snapshot, std::span<const std::uint8_t> exports, bool fragmentDescriptorSet, bool shaderImageMinLod, std::span<const std::uint64_t> storageReadFormats, bool* built = nullptr) {
     struct BindingPlanKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, BindingPlanKeyStorage>();
     key.clear();
@@ -1627,6 +1641,7 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
         }
     }
     runOnce(*plan, [&] {
+        if (built != nullptr) *built = true;
         try {
             plan->bindings = DescriptorBindingBuilder{}.Prepare(variant.bindings.layout, variant.info.info, variant.info.stage, snapshot, exports, variant.artifact.registrationModule, fragmentDescriptorSet, shaderImageMinLod, storageReadFormats);
         } catch (...) {
@@ -1853,7 +1868,15 @@ void applyResolvedTables(RecompileResult& result, const ResolvedImageTables& tab
     result.imageTableFaults = tables.faults;
 }
 
-RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
+RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr, MaterializeWork* work = nullptr) {
+    auto lap = work != nullptr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto elapsed = [&]() -> std::uint64_t {
+        if (work == nullptr) return 0;
+        const auto now = std::chrono::steady_clock::now();
+        const auto nanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - lap).count());
+        lap = now;
+        return nanoseconds;
+    };
     ResourceSnapshot merged;
     const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
     RecompileResult result;
@@ -1900,7 +1923,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         const auto index = reg - request.context.userDataBaseRegister;
         result.userDataRegisterReads |= reg >= request.context.userDataBaseRegister && index < 64u ? std::uint64_t{1} << index : ~std::uint64_t{0};
     }
-    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats);
+    static_cast<void>(elapsed());
+    const auto plan = preparedBindingPlan(variant, snapshot, request.context.pixel ? std::span<const std::uint8_t>(request.context.pixel->targetExportMapping) : std::span<const std::uint8_t>{}, request.target.registrationModules, request.target.shaderImageMinLod, request.target.storageReadFormats, work != nullptr ? &work->planBuilt : nullptr);
+    if (work != nullptr) work->planNanoseconds += elapsed();
     const DescriptorBindingPlan* bindingPlan = &plan->bindings;
     std::shared_ptr<PreparedModuleEntry> entry;
     struct LocalModuleKeyStorage {};
@@ -2011,6 +2036,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             built = std::move(specialized.spirv);
         };
         runOnce(*entry, [&] {
+            if (work != nullptr) work->moduleBuilt = true;
             try {
                 prepare();
             } catch (...) {
@@ -2028,11 +2054,14 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     } else {
         result.spirv = artifact.spirv;
     }
+    if (work != nullptr) work->moduleNanoseconds += elapsed();
     const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId);
     const auto& tables = *resolved;
+    if (work != nullptr) work->tableNanoseconds += elapsed();
     BindingAllocationResult bindings;
     DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant);
+    if (work != nullptr) work->bindingNanoseconds += elapsed();
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
     result.bindings = std::move(bindings.bindings);
     static const bool reporting = [] {
@@ -2078,7 +2107,9 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
     applyResolvedTables(result, tables, snapshot);
     dumpFinalSpirv(request, result);
+    static_cast<void>(elapsed());
     if (artifact.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+    if (work != nullptr) work->bindlessNanoseconds += elapsed();
     return result;
 }
 
@@ -2345,6 +2376,9 @@ void growMemoTable(ResultMemoTable& table) {
 
 struct ResultMemoCounters {
     std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0}, ghostHits{0}, growths{0}, tablePatches{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(ResultMemoChange::Count)> changed{};
+    std::atomic<std::uint64_t> firstOfVariant{0}, unchanged{0}, tablesOnly{0}, unpatchable{0}, plansBuilt{0}, modulesBuilt{0};
+    std::atomic<std::uint64_t> planNanoseconds{0}, moduleNanoseconds{0}, tableNanoseconds{0}, bindingNanoseconds{0}, bindlessNanoseconds{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
@@ -2780,6 +2814,22 @@ void reportResultMemo() {
     const auto tablePatches = counters.tablePatches.exchange(0, std::memory_order_relaxed);
     const auto total = static_cast<double>(hits + patched + misses);
     ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total (%llu rebuilt their image tables%s), %llu evictions, %llu patch mismatches, %llu trimmed, %llu misses of trimmed results; %llu results held, %.1f MiB of a %.1f MiB budget (%llu growths)\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(tablePatches), MaskedTableMemo() ? "" : ", tables kept exact by APS5_NO_MASKED_TABLE_MEMO", static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(ghostHits), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resultMemoBudget()) / 1048576.0, static_cast<unsigned long long>(counters.growths.load(std::memory_order_relaxed)));
+    std::array<unsigned long long, static_cast<std::size_t>(ResultMemoChange::Count)> changed{};
+    for (std::size_t component = 0; component < changed.size(); ++component) changed[component] = counters.changed[component].exchange(0, std::memory_order_relaxed);
+    const auto take = [](std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.exchange(0, std::memory_order_relaxed)); };
+    const auto milliseconds = [](std::atomic<std::uint64_t>& value) { return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / 1e6; };
+    const auto first = take(counters.firstOfVariant);
+    const auto unchanged = take(counters.unchanged);
+    const auto tablesOnly = take(counters.tablesOnly);
+    const auto unpatchable = take(counters.unpatchable);
+    const auto plansBuilt = take(counters.plansBuilt);
+    const auto modulesBuilt = take(counters.modulesBuilt);
+    const auto planMs = milliseconds(counters.planNanoseconds);
+    const auto moduleMs = milliseconds(counters.moduleNanoseconds);
+    const auto tableMs = milliseconds(counters.tableNanoseconds);
+    const auto bindingMs = milliseconds(counters.bindingNanoseconds);
+    const auto bindlessMs = milliseconds(counters.bindlessNanoseconds);
+    ProfileLine("[recompile] result memo misses (10 s): %llu misses, %llu the first of their variant, %llu whose patch cannot be kept; changed since the variant's previous miss: buffers %llu, images %llu, samplers %llu, registered views %llu, SRT or user data shape %llu, uniform fill %llu, table contents %llu, table positions %llu, stage inputs %llu, nothing the masked key holds %llu, only the tables %llu; work: %llu binding plans built %.1f ms, %llu modules specialized %.1f ms (module lookup included), tables resolved %.1f ms, bindings filled %.1f ms, bindless registrations %.1f ms, other %.1f ms\n", static_cast<unsigned long long>(misses), first, unpatchable, changed[0], changed[1], changed[2], changed[3], changed[4], changed[5], changed[6], changed[7], changed[8], unchanged, tablesOnly, plansBuilt, planMs, modulesBuilt, moduleMs, tableMs, bindingMs, bindlessMs, std::max(0.0, static_cast<double>(populate) / 1e6 - planMs - moduleMs - tableMs - bindingMs - bindlessMs));
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2788,6 +2838,181 @@ void reportResultMemo() {
 // Everything materializeResult reads besides the variant: the snapshot (the descriptor words, the
 // flattened SRT, the user data, the uniform fill) and, for the vertex family, the V# table the
 // attributes are resolved from.
+SnapshotComponents snapshotComponents(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
+    SnapshotComponents components{};
+    std::uint64_t hash = 0;
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    const auto begin = [&] { hash = 0xcbf29ce484222325ull; };
+    const auto end = [&](ResultMemoChange component) { components[static_cast<std::size_t>(component)] = hash; };
+    const auto mixWords = [&](std::span<const std::uint32_t> words) {
+        mix(words.size());
+        for (const auto word : words) mix(word);
+    };
+    const auto mixDescriptors = [&](const std::vector<DescriptorValue>& values) {
+        mix(values.size());
+        for (const auto& value : values) {
+            mix(value.dwordCount);
+            mix(value.availableDwordMask);
+            for (std::uint32_t i = 0; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+        }
+    };
+    begin();
+    if (masked) {
+        mix(snapshot.buffers.size());
+        for (std::size_t index = 0; index < snapshot.buffers.size(); ++index) {
+            const auto& value = snapshot.buffers[index];
+            mix(value.dwordCount);
+            mix(value.availableDwordMask);
+            const auto fields = BufferSpecializationFields(value);
+            mix(fields.present ? 4u | fields.misalignment | fields.tail << 3u : 0u);
+            mix(fields.word1);
+            if (value.dwordCount > 3u) mix(fields.word3);
+            for (std::uint32_t i = 4; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+        }
+    } else {
+        mixDescriptors(snapshot.buffers);
+    }
+    end(ResultMemoChange::Buffers);
+    begin();
+    if (masked) {
+        mix(snapshot.images.size());
+        for (const auto& value : snapshot.images) {
+            mix(value.dwordCount);
+            mix(value.availableDwordMask);
+            mix(value.dwords[0] != 0u || (value.dwords[1] & 0xffu) != 0u);
+            if (value.dwordCount > 1u) mix(value.dwords[1] & ~0xffu);
+            for (std::uint32_t i = 2; i < value.dwordCount && i < value.dwords.size(); ++i) mix(value.dwords[i]);
+        }
+    } else {
+        mixDescriptors(snapshot.images);
+    }
+    end(ResultMemoChange::Images);
+    begin();
+    mixDescriptors(snapshot.samplers);
+    end(ResultMemoChange::Samplers);
+    begin();
+    mix(snapshot.registeredImages.size());
+    for (const auto& view : masked ? std::span<const RegisteredImageView>{} : std::span<const RegisteredImageView>(snapshot.registeredImages)) {
+        mix(view.resource);
+        mix(view.record);
+        mix(view.address);
+        mix(view.rangeAddress);
+        mix(view.rangeBytes);
+        mix(view.allocationAddress);
+        mix(view.allocationBytes);
+        mix(view.backingSerial);
+        mix(view.hasRange);
+        mix(view.readable);
+        mix(view.writable);
+        mix(view.gpu);
+        for (const auto word : view.provenance.dwords) mix(word);
+        for (const auto word : view.effective.dwords) mix(word);
+    }
+    end(ResultMemoChange::RegisteredViews);
+    begin();
+    if (masked) {
+        mix(snapshot.flattenedSrt.size());
+        mix(snapshot.userData.size());
+    } else {
+        mixWords(snapshot.flattenedSrt);
+        mixWords(snapshot.userData);
+    }
+    end(ResultMemoChange::SrtAndUserData);
+    begin();
+    mix(static_cast<std::uint64_t>(snapshot.uniformFill.kind));
+    mix(snapshot.uniformFill.resource);
+    for (const auto stride : snapshot.uniformFill.groupStride) mix(stride);
+    mix(snapshot.uniformFill.words);
+    mix(snapshot.uniformFill.value);
+    end(ResultMemoChange::UniformFill);
+    const auto& tables = snapshot.tables;
+    const auto mixContent = [&](const ImageTableColumnSnapshot& table) {
+        mix(table.size);
+        mix(table.records);
+        mix(table.keys);
+        mix(table.fault);
+        mix(table.outside ? 1u : 0u);
+        mix(table.nested ? 1u : 0u);
+        mix(table.pointerKeyed ? 1u : 0u);
+        mix(table.codes.Hash());
+        mix(table.words.Hash());
+    };
+    const auto mixPositions = [&](const ImageTableColumnSnapshot& table) {
+        mix(table.base);
+        mix(table.pointers.Hash());
+        mix(table.readRanges.Hash());
+    };
+    begin();
+    mix(tables.tables.size());
+    for (const auto& table : tables.tables) mixContent(table);
+    mix(tables.nested.size());
+    for (const auto& table : tables.nested) mixContent(table);
+    end(ResultMemoChange::TableContents);
+    begin();
+    mix(tables.shader);
+    for (const auto& table : tables.tables) mixPositions(table);
+    for (const auto& table : tables.nested) mixPositions(table);
+    mix(tables.ranges.size());
+    for (const auto& [base, size] : tables.ranges) {
+        mix(base);
+        mix(size);
+    }
+    end(ResultMemoChange::TablePositions);
+    begin();
+    for (const auto threads : partialThreads(request)) mix(threads);
+    mix(request.layout.pushConstantOffsetBytes);
+    if (request.context.pixel) {
+        for (const auto mapping : request.context.pixel->targetExportMapping) mix(mapping);
+        for (const auto packing : request.context.pixel->targetExportPacking) mix(static_cast<std::uint64_t>(packing));
+        mix(request.context.pixel->dualSourceBlend);
+        mix(request.context.pixel->reversedBlend);
+        mix(static_cast<std::uint64_t>(request.context.pixel->rasterPrimitive));
+        mix(request.context.pixel->layerExported);
+        mix(request.context.pixel->targetMerges.size());
+        for (const auto& merge : request.context.pixel->targetMerges) {
+            mix(merge.target);
+            mix(merge.mask);
+            mix(merge.samples);
+            mix(static_cast<std::uint64_t>(merge.packing));
+            mix(merge.blendControl);
+            mix(merge.layered);
+            mix(merge.firstSlice);
+            mix(merge.lastSlice);
+            for (const auto word : merge.descriptor) mix(word);
+            if (!merge.blend.enabled) continue;
+            mix(merge.blend.snorm);
+            mix(merge.blend.colorSource);
+            mix(merge.blend.colorDestination);
+            mix(merge.blend.colorOperation);
+            mix(merge.blend.alphaSource);
+            mix(merge.blend.alphaDestination);
+            mix(merge.blend.alphaOperation);
+            mix(merge.blend.writeMask);
+            for (const auto word : merge.blend.constants) mix(word);
+        }
+    }
+    if (request.context.vertex) {
+        const auto& vertex = *request.context.vertex;
+        const auto count = std::min<std::uint32_t>(vertex.resourcesNum, ShaderVertexStageInfo::MaxResources);
+        mix(count);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            for (const auto field : vertex.resources[i].fields) mix(field);
+            mix(vertex.resourcesDst[i].fetchIndex);
+        }
+    } else {
+        mix(1ull << 32u);
+    }
+    end(ResultMemoChange::StageInputs);
+    return components;
+}
+
+bool tableComponent(std::size_t component) {
+    return component == static_cast<std::size_t>(ResultMemoChange::TableContents) || component == static_cast<std::size_t>(ResultMemoChange::TablePositions);
+}
+
 std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapshot& snapshot, bool masked) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
@@ -2944,7 +3169,6 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
 // object, a miss materializes outside the source mutex and inserts (a concurrent miss's object is
 // as good). `memoHit` reports the hit.
 std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& source, const std::shared_ptr<const CompiledVariant>& variant, const RecompileRequest& request, const ResourceSnapshot& snapshot, bool cacheHit, bool* memoHit, bool memoOnly = false, bool* contended = nullptr) {
-    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto variantId = variant->artifact.variantId;
     const auto hash = snapshotHash(request, snapshot, false);
     const auto index = (variantId * 0x9e3779b97f4a7c15ull) ^ hash;
@@ -2995,7 +3219,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
     }
     if (memoOnly && donor == nullptr) return nullptr;
-    const auto started = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto started = std::chrono::steady_clock::now();
     std::shared_ptr<RecompileResult> result;
     std::shared_ptr<MemoPatch> patch;
     if (donor != nullptr) {
@@ -3006,12 +3230,20 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
             counters.tablePatches.fetch_add(1, std::memory_order_relaxed);
         }
         if (VerifyMaskedResultMemo()) verifyPatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr), variantId);
-        if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+        counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);
     } else {
         if (masking) patch = std::make_shared<MemoPatch>();
-        result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get()));
-        if (profile) counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
+        MaterializeWork work;
+        result = std::make_shared<RecompileResult>(materializeResult(*variant, request, snapshot, false, patch.get(), &work));
+        counters.plansBuilt.fetch_add(work.planBuilt ? 1u : 0u, std::memory_order_relaxed);
+        counters.modulesBuilt.fetch_add(work.moduleBuilt ? 1u : 0u, std::memory_order_relaxed);
+        counters.planNanoseconds.fetch_add(work.planNanoseconds, std::memory_order_relaxed);
+        counters.moduleNanoseconds.fetch_add(work.moduleNanoseconds, std::memory_order_relaxed);
+        counters.tableNanoseconds.fetch_add(work.tableNanoseconds, std::memory_order_relaxed);
+        counters.bindingNanoseconds.fetch_add(work.bindingNanoseconds, std::memory_order_relaxed);
+        counters.bindlessNanoseconds.fetch_add(work.bindlessNanoseconds, std::memory_order_relaxed);
+        counters.populateNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.misses.fetch_add(1, std::memory_order_relaxed);
         const std::array<ResultMemoGhostKey, 2> trimmedKeys{{{variantId, hash, false}, {variantId, maskedHash, true}}};
         noteResultMemoMiss(std::span<const ResultMemoGhostKey>(trimmedKeys.data(), masking ? 2u : 1u));
@@ -3059,8 +3291,31 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
         return shared;
     };
+    const auto maskedComponents = masking ? snapshotComponents(request, snapshot, true) : SnapshotComponents{};
     {
         std::lock_guard lock(source.mutex);
+        if (masking) {
+            if (patch == nullptr || !patch->valid) counters.unpatchable.fetch_add(1, std::memory_order_relaxed);
+            auto& kept = source.missComponents;
+            const auto previous = std::ranges::find_if(kept, [&](const auto& entry) { return entry.first == variantId; });
+            if (previous == kept.end()) {
+                counters.firstOfVariant.fetch_add(1, std::memory_order_relaxed);
+                if (kept.size() >= MissComponentsPerSource) kept.erase(kept.begin());
+                kept.push_back({variantId, maskedComponents});
+            } else {
+                bool any = false;
+                bool tablesOnly = true;
+                for (std::size_t component = 0; component < maskedComponents.size(); ++component) {
+                    if (previous->second[component] == maskedComponents[component]) continue;
+                    counters.changed[component].fetch_add(1, std::memory_order_relaxed);
+                    any = true;
+                    tablesOnly = tablesOnly && tableComponent(component);
+                }
+                if (!any) counters.unchanged.fetch_add(1, std::memory_order_relaxed);
+                else if (tablesOnly) counters.tablesOnly.fetch_add(1, std::memory_order_relaxed);
+                previous->second = maskedComponents;
+            }
+        }
         shared = insert(source.memo, index, hash, nullptr, true, 0u);
         if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false, patch->tables ? tablesHash(snapshot.tables) : 0u));
     }
@@ -3441,7 +3696,18 @@ void SetResultMemoTrimHook(std::function<void()> hook) {
 
 ResultMemoCounts ResultMemoTotals() {
     const auto& counters = resultMemoCounters();
-    return {counters.hits.load(std::memory_order_relaxed), counters.patched.load(std::memory_order_relaxed), counters.misses.load(std::memory_order_relaxed), counters.tablePatches.load(std::memory_order_relaxed), counters.mismatches.load(std::memory_order_relaxed)};
+    ResultMemoCounts totals{counters.hits.load(std::memory_order_relaxed), counters.patched.load(std::memory_order_relaxed), counters.misses.load(std::memory_order_relaxed), counters.tablePatches.load(std::memory_order_relaxed), counters.mismatches.load(std::memory_order_relaxed)};
+    for (std::size_t component = 0; component < totals.changed.size(); ++component) totals.changed[component] = counters.changed[component].load(std::memory_order_relaxed);
+    totals.firstOfVariant = counters.firstOfVariant.load(std::memory_order_relaxed);
+    totals.unchanged = counters.unchanged.load(std::memory_order_relaxed);
+    totals.tablesOnly = counters.tablesOnly.load(std::memory_order_relaxed);
+    totals.unpatchable = counters.unpatchable.load(std::memory_order_relaxed);
+    totals.plansBuilt = counters.plansBuilt.load(std::memory_order_relaxed);
+    totals.modulesBuilt = counters.modulesBuilt.load(std::memory_order_relaxed);
+    totals.populateNanoseconds = counters.populateNanoseconds.load(std::memory_order_relaxed);
+    totals.patchNanoseconds = counters.patchNanoseconds.load(std::memory_order_relaxed);
+    totals.tableNanoseconds = counters.tableNanoseconds.load(std::memory_order_relaxed);
+    return totals;
 }
 
 std::uint64_t ResultMemoBytes() {
