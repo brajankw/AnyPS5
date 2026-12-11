@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include <algorithm>
+#include <cassert>
 
 namespace AgcDriver::DriverDetail {
 
@@ -86,6 +87,80 @@ bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right)
     }
     if (left.chunks.empty() && right.chunks.empty()) return SameCapturedWords(left.words, left.shared, right.words, right.shared);
     return SameCapturedWords(CapturedWords(left), left.shared, CapturedWords(right), right.shared);
+}
+
+std::uint64_t CapturedChunkTable::Intern(DispatchVariant& variant) const {
+    std::uint64_t unheld = 0;
+    for (auto& chunk : variant.chunks) {
+        const auto bucket = held.find(chunk->hash);
+        const Reference* same = nullptr;
+        if (bucket != held.end()) {
+            for (const auto& reference : bucket->second) {
+                if (reference.chunk == chunk || SameCapturedChunk(*reference.chunk, *chunk)) {
+                    same = &reference;
+                    break;
+                }
+            }
+        }
+        if (same == nullptr) {
+            unheld += CapturedChunkBytes(*chunk);
+            continue;
+        }
+        if (same->chunk != chunk) chunk = same->chunk;
+    }
+    return unheld;
+}
+
+std::uint64_t CapturedChunkTable::UnheldBytes(const DispatchVariant& variant) const {
+    std::uint64_t bytes = 0;
+    for (const auto& chunk : variant.chunks) {
+        const auto bucket = held.find(chunk->hash);
+        const bool kept = bucket != held.end() && std::any_of(bucket->second.begin(), bucket->second.end(), [&](const Reference& reference) { return reference.chunk == chunk; });
+        if (!kept) bytes += CapturedChunkBytes(*chunk);
+    }
+    return bytes;
+}
+
+std::uint64_t CapturedChunkTable::Account(const DispatchVariant& variant, bool added) {
+    std::uint64_t bytes = 0;
+    for (const auto& chunk : variant.chunks) {
+        auto& bucket = held[chunk->hash];
+        auto reference = std::find_if(bucket.begin(), bucket.end(), [&](const Reference& kept) { return kept.chunk == chunk; });
+        const auto chunkBytes = CapturedChunkBytes(*chunk);
+        if (added) {
+            if (reference == bucket.end()) {
+                bucket.push_back({chunk, 0});
+                reference = bucket.end() - 1;
+            }
+            if (reference->references++ == 0) {
+                bytes += chunkBytes;
+                ++footprint.chunks;
+                footprint.bytes += chunkBytes;
+            }
+            ++footprint.references;
+            footprint.referencedBytes += chunkBytes;
+            continue;
+        }
+        assert(reference != bucket.end() && reference->references != 0);
+        if (reference == bucket.end() || reference->references == 0) {
+            if (bucket.empty()) held.erase(chunk->hash);
+            continue;
+        }
+        --footprint.references;
+        footprint.referencedBytes -= chunkBytes;
+        if (--reference->references != 0) continue;
+        bytes += chunkBytes;
+        --footprint.chunks;
+        footprint.bytes -= chunkBytes;
+        bucket.erase(reference);
+        if (bucket.empty()) held.erase(chunk->hash);
+    }
+    return bytes;
+}
+
+void CapturedChunkTable::Clear() {
+    held.clear();
+    footprint = {};
 }
 
 }

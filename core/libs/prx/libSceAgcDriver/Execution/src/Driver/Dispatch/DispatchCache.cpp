@@ -210,13 +210,28 @@ std::uint64_t Driver::variantBytes(const DispatchVariant& variant) {
     return bytes;
 }
 
+bool Driver::DispatchCacheSharedPages() {
+    static const bool shared = std::getenv("APS5_NO_DISPATCH_CACHE_SHARED_PAGES") == nullptr;
+    return shared;
+}
+
+void Driver::ShareDispatchWords(DispatchVariant& variant) {
+    if (variant.linking == nullptr && !stampValidate() && DispatchCacheSharedPages()) ShareCapturedWords(variant);
+}
+
+CapturedChunkFootprint Driver::DispatchCacheChunks() {
+    std::lock_guard lock(dispatchCacheMutex);
+    return dispatchCacheChunks.Footprint();
+}
+
 void Driver::accountVariant(const DispatchVariant& variant, bool added) {
+    const auto bytes = variantBytes(variant) + dispatchCacheChunks.Account(variant, added);
     if (added) {
         ++dispatchCacheVariants;
-        dispatchCacheVariantBytes += variantBytes(variant);
+        dispatchCacheVariantBytes += bytes;
     } else {
         --dispatchCacheVariants;
-        dispatchCacheVariantBytes -= variantBytes(variant);
+        dispatchCacheVariantBytes -= bytes;
     }
 }
 

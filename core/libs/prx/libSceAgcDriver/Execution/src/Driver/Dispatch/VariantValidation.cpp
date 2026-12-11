@@ -45,7 +45,7 @@ void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<Shad
                 ++chunk;
                 offset = 0;
             }
-            Graphics::Require(count == 0 || (chunk < variant.chunks.size() && offset + count <= variant.chunks[chunk]->words.size()), "a draw-cache entry's shared pages do not cover its runs");
+            Graphics::Require(count == 0 || (chunk < variant.chunks.size() && offset + count <= variant.chunks[chunk]->words.size()), "a cache entry's shared pages do not cover its runs");
             regions.push_back({begin, count == 0 ? std::span<const std::byte>{} : std::as_bytes(std::span<const std::uint32_t>(variant.chunks[chunk]->words).subspan(offset, count))});
             offset += count;
         }

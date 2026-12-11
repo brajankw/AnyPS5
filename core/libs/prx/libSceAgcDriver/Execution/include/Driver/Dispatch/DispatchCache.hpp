@@ -17,7 +17,7 @@
 #include <memory>
 #include <set>
 #include <span>
-#include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -99,6 +99,30 @@ std::size_t CapturedWordCount(const DispatchVariant& variant);
 std::vector<std::uint32_t> CapturedWords(const DispatchVariant& variant);
 void ShareCapturedWords(DispatchVariant& variant);
 bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right);
+
+struct CapturedChunkFootprint {
+    std::uint64_t chunks = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t references = 0;
+    std::uint64_t referencedBytes = 0;
+};
+
+class CapturedChunkTable {
+public:
+    std::uint64_t Intern(DispatchVariant& variant) const;
+    std::uint64_t UnheldBytes(const DispatchVariant& variant) const;
+    std::uint64_t Account(const DispatchVariant& variant, bool added);
+    void Clear();
+    const CapturedChunkFootprint& Footprint() const { return footprint; }
+
+private:
+    struct Reference {
+        std::shared_ptr<const CapturedChunk> chunk;
+        std::uint64_t references = 0;
+    };
+    std::unordered_map<std::uint64_t, std::vector<Reference>> held;
+    CapturedChunkFootprint footprint;
+};
 
 struct UserWordMove {
     std::uint32_t index, from, to;

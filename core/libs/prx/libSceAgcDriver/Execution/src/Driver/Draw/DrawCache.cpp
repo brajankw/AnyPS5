@@ -98,31 +98,13 @@ bool Driver::DrawCacheSharedPages() {
     return shared;
 }
 
-Driver::DrawChunkFootprint Driver::DrawCacheChunks() {
+CapturedChunkFootprint Driver::DrawCacheChunks() {
     std::lock_guard lock(drawCacheMutex);
-    return drawChunkFootprint;
+    return drawCacheChunks.Footprint();
 }
 
 std::uint64_t Driver::internDrawChunks(DispatchVariant& variant) {
-    std::uint64_t unshared = 0;
-    for (auto& chunk : variant.chunks) {
-        const auto bucket = drawCacheChunks.find(chunk->hash);
-        const DrawChunkReference* same = nullptr;
-        if (bucket != drawCacheChunks.end()) {
-            for (const auto& reference : bucket->second) {
-                if (reference.chunk == chunk || SameCapturedChunk(*reference.chunk, *chunk)) {
-                    same = &reference;
-                    break;
-                }
-            }
-        }
-        if (same == nullptr) {
-            unshared += CapturedChunkBytes(*chunk);
-            continue;
-        }
-        if (same->chunk != chunk) chunk = same->chunk;
-    }
-    return unshared;
+    return drawCacheChunks.Intern(variant);
 }
 
 bool Driver::drawCacheIndirect() {
@@ -197,36 +179,7 @@ void Driver::promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const
 }
 
 void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
-    auto bytes = variantBytes(variant);
-    for (const auto& chunk : variant.chunks) {
-        auto& bucket = drawCacheChunks[chunk->hash];
-        auto reference = std::find_if(bucket.begin(), bucket.end(), [&](const DrawChunkReference& held) { return held.chunk == chunk; });
-        const auto chunkBytes = CapturedChunkBytes(*chunk);
-        if (added) {
-            if (reference == bucket.end()) {
-                bucket.push_back({chunk, 0});
-                reference = bucket.end() - 1;
-            }
-            if (reference->references++ == 0) {
-                bytes += chunkBytes;
-                ++drawChunkFootprint.chunks;
-                drawChunkFootprint.bytes += chunkBytes;
-            }
-            ++drawChunkFootprint.references;
-            drawChunkFootprint.referencedBytes += chunkBytes;
-            continue;
-        }
-        assert(reference != bucket.end() && reference->references != 0);
-        if (reference == bucket.end() || reference->references == 0) continue;
-        --drawChunkFootprint.references;
-        drawChunkFootprint.referencedBytes -= chunkBytes;
-        if (--reference->references != 0) continue;
-        bytes += chunkBytes;
-        --drawChunkFootprint.chunks;
-        drawChunkFootprint.bytes -= chunkBytes;
-        bucket.erase(reference);
-        if (bucket.empty()) drawCacheChunks.erase(chunk->hash);
-    }
+    auto bytes = variantBytes(variant) + drawCacheChunks.Account(variant, added);
     if (const auto* result = variant.compiled.get(); result != nullptr) {
         if (added) {
             if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
@@ -343,12 +296,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         std::uint64_t bytes = 0;
         for (const auto& variant : fresh) {
             if (variant == nullptr) continue;
-            bytes += variantBytes(*variant);
-            for (const auto& chunk : variant->chunks) {
-                const auto bucket = drawCacheChunks.find(chunk->hash);
-                const bool held = bucket != drawCacheChunks.end() && std::any_of(bucket->second.begin(), bucket->second.end(), [&](const DrawChunkReference& reference) { return reference.chunk == chunk; });
-                if (!held) bytes += CapturedChunkBytes(*chunk);
-            }
+            bytes += variantBytes(*variant) + drawCacheChunks.UnheldBytes(*variant);
         }
         if (bytes > limit) {
             ++drawEntryCounters.oversized;
@@ -363,8 +311,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
             if (committed) return;
             for (auto& item : driver.drawCache) item.second->chargedRecipeBytes.reset();
             driver.drawCacheResultReferences.clear();
-            driver.drawCacheChunks.clear();
-            driver.drawChunkFootprint = {};
+            driver.drawCacheChunks.Clear();
             driver.drawCache.clear();
             driver.drawShapes.clear();
             driver.drawOrder.clear();

@@ -159,14 +159,11 @@ public:
     };
     DispatchCacheFootprint DispatchCacheSize();
     DispatchCacheFootprint DrawCacheSize();
-    struct DrawChunkFootprint {
-        std::uint64_t chunks = 0;
-        std::uint64_t bytes = 0;
-        std::uint64_t references = 0;
-        std::uint64_t referencedBytes = 0;
-    };
-    DrawChunkFootprint DrawCacheChunks();
+    CapturedChunkFootprint DrawCacheChunks();
+    CapturedChunkFootprint DispatchCacheChunks();
     static bool DrawCacheSharedPages();
+    static bool DispatchCacheSharedPages();
+    static void ShareDispatchWords(DispatchVariant& variant);
     static std::uint64_t DispatchCacheBytes();
     static std::size_t DrawCacheEntries();
     static std::size_t DrawKeySightingKeys();
@@ -255,6 +252,7 @@ private:
     static std::uint64_t variantBytes(const DispatchVariant& variant);
     void accountVariant(const DispatchVariant& variant, bool added);
     void eraseDispatchEntry(std::unordered_map<std::uint64_t, std::shared_ptr<DispatchEntry>>::iterator it);
+    void storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant);
     void classifyDiffering(std::uint64_t program, std::uint64_t key, const DispatchVariant& old, const DispatchVariant& fresh, const ShaderRecompiler::ResourceCapture* capture, EntryCounters& counters);
     void reportDispatchCache(EntryCounters& counters);
     void lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, SlowDispatchLookup& slow, const DispatchKeyInputs* relocationInputs = nullptr, bool* relocatedHit = nullptr);
@@ -584,6 +582,7 @@ private:
 
     std::uint64_t dispatchCacheVariants = 0;
     std::uint64_t dispatchCacheVariantBytes = 0;
+    CapturedChunkTable dispatchCacheChunks;
 
     EntryCounters entryCounters;
 
@@ -593,12 +592,7 @@ private:
 
     std::unordered_map<std::uint64_t, std::shared_ptr<DrawEntry>> drawCache;
     std::unordered_map<const ShaderRecompiler::RecompileResult*, std::size_t> drawCacheResultReferences;
-    struct DrawChunkReference {
-        std::shared_ptr<const CapturedChunk> chunk;
-        std::uint64_t references = 0;
-    };
-    std::unordered_map<std::uint64_t, std::vector<DrawChunkReference>> drawCacheChunks;
-    DrawChunkFootprint drawChunkFootprint;
+    CapturedChunkTable drawCacheChunks;
     std::unordered_map<std::uint64_t, std::uint64_t> drawShapes;
     std::unordered_set<std::uint64_t> traceShapes, traceKeysSeen, traceKeysEvicted;
     std::list<std::uint64_t> drawOrder;
