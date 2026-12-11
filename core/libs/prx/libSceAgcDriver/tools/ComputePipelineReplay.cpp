@@ -2,6 +2,9 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libc/include/LogFile.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -38,30 +41,64 @@ constexpr std::size_t MaxImportedCacheBytes = std::size_t{4} << 30u;
 std::atomic<const char*> stage{"starting"};
 std::atomic<bool> leavingMain{false};
 
+void Final(const std::string& text) {
+    const auto line = "compute pipeline replay: " + text + " (" + AgcDriver::HostMemoryStateText() + ")\n";
+    std::fflush(nullptr);
+    log_file::CrashWrite(log_file::StandardError, line.data(), line.size());
+}
+
 void Stage(const char* what) {
     stage.store(what, std::memory_order_release);
+    const auto line = std::string("compute pipeline replay step: ") + what + " (" + AgcDriver::HostMemoryStateText() + ")\n";
+    std::fputs(line.c_str(), stderr);
+    std::fflush(stderr);
+    LogFileFlush_nid_no_patch();
 }
 
 void ReportExitOutsideMain() {
     if (leavingMain.load(std::memory_order_acquire)) return;
-    std::fprintf(stderr, "compute pipeline replay: the process is exiting through exit() while %s, not from main\n", stage.load(std::memory_order_acquire));
-    std::fflush(stderr);
+    Final(std::string("the process is exiting through exit() while ") + stage.load(std::memory_order_acquire) + ", not from main");
 }
 
 [[noreturn]] void ReportTerminate() {
-    std::fprintf(stderr, "compute pipeline replay: std::terminate was called while %s\n", stage.load(std::memory_order_acquire));
-    std::fflush(stderr);
+    Final(std::string("std::terminate was called while ") + stage.load(std::memory_order_acquire));
     std::abort();
 }
 
 int Leave(int code) {
-    if (code != 0) {
-        std::fprintf(stderr, "compute pipeline replay: exits with code %d while %s\n", code, stage.load(std::memory_order_acquire));
-        std::fflush(stderr);
-    }
+    if (code != 0) Final("exits with code " + std::to_string(code) + " while " + stage.load(std::memory_order_acquire));
     leavingMain.store(true, std::memory_order_release);
     return code;
 }
+
+#ifdef _WIN32
+std::atomic<unsigned> exceptionLines{0};
+
+LONG WINAPI ReportFirstChance(EXCEPTION_POINTERS* pointers) {
+    const auto code = pointers->ExceptionRecord->ExceptionCode;
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:
+        case EXCEPTION_IN_PAGE_ERROR:
+        case EXCEPTION_STACK_OVERFLOW:
+        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case EXCEPTION_PRIV_INSTRUCTION:
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        case 0xc0000017u:
+        case 0xc0000374u:
+            break;
+        default:
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (exceptionLines.fetch_add(1, std::memory_order_relaxed) >= 4) return EXCEPTION_CONTINUE_SEARCH;
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    const bool known = GlobalMemoryStatusEx(&status) != 0;
+    char line[256];
+    const int length = std::snprintf(line, sizeof(line), "compute pipeline replay note: first-chance exception 0x%08lx at %p on thread %lu while %s (free physical %llu MiB, page file available %llu MiB)\n", static_cast<unsigned long>(code), pointers->ExceptionRecord->ExceptionAddress, static_cast<unsigned long>(GetCurrentThreadId()), stage.load(std::memory_order_acquire), known ? static_cast<unsigned long long>(status.ullAvailPhys >> 20u) : 0ull, known ? static_cast<unsigned long long>(status.ullAvailPageFile >> 20u) : 0ull);
+    if (length > 0) log_file::CrashWrite(log_file::StandardError, line, static_cast<std::size_t>(std::min<int>(length, static_cast<int>(sizeof(line) - 1))));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
 
 struct Options {
     std::filesystem::path source;
@@ -532,7 +569,7 @@ int Run(int argc, char** argv) {
         std::cout << report;
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "compute pipeline replay: " << error.what() << '\n';
+        Final(std::string("failed while ") + stage.load(std::memory_order_acquire) + ": " + error.what());
         return 1;
     }
 }
@@ -542,5 +579,10 @@ int Run(int argc, char** argv) {
 int main(int argc, char** argv) {
     std::set_terminate(&ReportTerminate);
     std::atexit(&ReportExitOutsideMain);
+#ifdef _WIN32
+    AddVectoredExceptionHandler(1, &ReportFirstChance);
+#endif
+    AgcDriver::VulkanDevice::SetStepHook(&Stage);
+    Stage("starting");
     return Leave(Run(argc, argv));
 }

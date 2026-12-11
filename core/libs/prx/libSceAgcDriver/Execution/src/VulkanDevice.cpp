@@ -469,6 +469,12 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
+std::atomic<void (*)(const char*)> stepHook{nullptr};
+
+void noteStep(const char* step) {
+    if (const auto hook = stepHook.load(std::memory_order_acquire)) hook(step);
+}
+
 bool CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, std::uint64_t spirvBytes, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
@@ -736,7 +742,9 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
             const auto eq = view.find(L'=');
             const std::wstring_view key = eq != std::wstring_view::npos ? view.substr(0, eq) : view;
             const bool skip = _wcsicmp(std::wstring(key).c_str(), L"APS5_COMPUTE_COMPILE_HELPER") == 0
-                || _wcsicmp(std::wstring(key).c_str(), L"APS5_PIPELINE_STATS") == 0;
+                || _wcsicmp(std::wstring(key).c_str(), L"APS5_PIPELINE_STATS") == 0
+                || _wcsicmp(std::wstring(key).c_str(), L"ANYPS5_LOG_MAX_BYTES") == 0
+                || _wcsicmp(std::wstring(key).c_str(), L"ANYPS5_LOG_KEEP") == 0;
             if (!skip) {
                 environment.insert(environment.end(), entry, entry + length + 1);
             }
@@ -787,6 +795,17 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     }
     DWORD exitCode = 1;
     GetExitCodeProcess(process.hProcess, &exitCode);
+    std::string ending = "; host then: " + HostMemoryStateText();
+    PROCESS_MEMORY_COUNTERS_EX ended{};
+    ended.cb = sizeof(ended);
+    if (K32GetProcessMemoryInfo(process.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&ended), sizeof(ended)) != 0) ending += "; helper peak private " + std::to_string(static_cast<std::uint64_t>(ended.PeakPagefileUsage) >> 20u) + " MiB";
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (GetProcessTimes(process.hProcess, &created, &exited, &kernel, &user) != 0) {
+        const auto ticks = [](const FILETIME& time) { return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime; };
+        char times[96];
+        std::snprintf(times, sizeof(times), ", ran %.1f s with %.1f s of CPU", static_cast<double>(ticks(exited) - ticks(created)) / 1e7, static_cast<double>(ticks(kernel) + ticks(user)) / 1e7);
+        ending += times;
+    }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     if (!finished) {
@@ -794,7 +813,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         return false;
     }
     if (exitCode != 0) {
-        error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(exitCode), errorPath);
+        error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(exitCode) + ending, errorPath);
         return false;
     }
     return true;
@@ -808,6 +827,8 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     if (child == 0) {
         unsetenv("APS5_COMPUTE_COMPILE_HELPER");
         unsetenv("APS5_PIPELINE_STATS");
+        unsetenv("ANYPS5_LOG_MAX_BYTES");
+        unsetenv("ANYPS5_LOG_KEEP");
         const int errorOut = open(errorStr.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (errorOut >= 0) {
             dup2(errorOut, STDOUT_FILENO);
@@ -850,11 +871,11 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     if (WIFSIGNALED(status)) {
-        error = WithComputeCompileHelperStderr("helper was stopped by signal " + std::to_string(WTERMSIG(status)) + " (wait status " + HexCode(static_cast<unsigned>(status)) + ")", errorPath);
+        error = WithComputeCompileHelperStderr("helper was stopped by signal " + std::to_string(WTERMSIG(status)) + " (wait status " + HexCode(static_cast<unsigned>(status)) + "); host then: " + HostMemoryStateText(), errorPath);
         return false;
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(static_cast<unsigned>(WIFEXITED(status) ? WEXITSTATUS(status) : status)), errorPath);
+        error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(static_cast<unsigned>(WIFEXITED(status) ? WEXITSTATUS(status) : status)) + "; host then: " + HostMemoryStateText(), errorPath);
         return false;
     }
     return true;
@@ -1999,9 +2020,11 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
     VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     cacheInfo.initialDataSize = initialCache.size();
     cacheInfo.pInitialData = initialCache.data();
+    noteStep("creating the replay pipeline cache");
     check(state->DeviceFunction<PFN_vkCreatePipelineCache>("vkCreatePipelineCache")(state->device, &cacheInfo, nullptr, &replay.cache), "vkCreatePipelineCache replay");
     result.cacheMilliseconds = elapsed(phase);
     phase = std::chrono::steady_clock::now();
+    noteStep("creating the shader module");
     objects.module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, capture.spirv.data(), capture.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule replay");
     result.moduleMilliseconds = elapsed(phase);
     phase = std::chrono::steady_clock::now();
@@ -2064,7 +2087,9 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
     check(state->DeviceFunction<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(state->device, &layoutInfo, nullptr, &objects.layout), "vkCreatePipelineLayout replay");
     result.layoutMilliseconds = elapsed(phase);
     phase = std::chrono::steady_clock::now();
+    noteStep("creating the compute pipeline");
     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), replay.cache, objects.module, capture.spirv.size() * sizeof(std::uint32_t), objects.layout, capture.flags, capture.stageFlags, specialization.Info(), capture.requiredSubgroupSize, &objects.pipeline);
+    noteStep("reading the pipeline cache data");
     result.pipelineMilliseconds = elapsed(phase);
     if ((capture.flags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) != 0) Graphics::LogPipelineStatistics_nid_no_patch(graphicsContext(), objects.pipeline);
     phase = std::chrono::steady_clock::now();
@@ -2325,6 +2350,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
 #endif
     create.enabledExtensionCount = static_cast<std::uint32_t>(instanceExtensions.size());
     create.ppEnabledExtensionNames = instanceExtensions.empty() ? nullptr : instanceExtensions.data();
+    noteStep("creating the Vulkan instance");
     const VkResult instanceResult = state->InstanceFunction<PFN_vkCreateInstance>("vkCreateInstance")(&create, nullptr, &state->instance);
     if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) throw VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
     check(instanceResult, "vkCreateInstance");
@@ -3483,6 +3509,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
     }
     deviceInfo.pNext = &bdaFeatures;
     auto shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
+    noteStep("creating the Vulkan device");
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
     state->shaderProfile = std::move(shaderProfile);
     if (compileOnly) {
@@ -5101,6 +5128,10 @@ std::uint64_t VulkanDevice::WindowSelectDispatches() {
 
 VulkanDevice::ComputePipelineCreation VulkanDevice::ComputePipelineCounts() {
     return {computePipelinesCreated.load(std::memory_order_relaxed), computePipelinesCreatedLocked.load(std::memory_order_relaxed), computePipelinesCreatedAhead.load(std::memory_order_relaxed), computePipelinesBackgroundFallbacks.load(std::memory_order_relaxed), computePipelinesJoined.load(std::memory_order_relaxed)};
+}
+
+void VulkanDevice::SetStepHook(void (*hook)(const char* step)) {
+    stepHook.store(hook, std::memory_order_release);
 }
 
 void VulkanDevice::SetComputeCreateHookForTest(void (*hook)(bool)) {

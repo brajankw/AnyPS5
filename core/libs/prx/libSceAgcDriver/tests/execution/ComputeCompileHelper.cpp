@@ -50,6 +50,11 @@ int FailAsHelper(const char* capturePath) {
     std::ofstream(marker, std::ios::binary) << "ran";
     if (mode == "silent-once") return ranBefore ? 0 : 1;
     if (mode == "silent") return 1;
+    if (mode == "steps-once") {
+        std::fprintf(stderr, "compute pipeline replay step: creating the compute pipeline (free physical 1 MiB, commit available 1 MiB, job room unlimited)\n");
+        std::fflush(stderr);
+        return ranBefore ? 0 : 1;
+    }
     if (mode == "message-once") {
         if (ranBefore) return 0;
         std::fprintf(stderr, "compute pipeline replay: failed on purpose\n");
@@ -101,6 +106,10 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
         std::filesystem::remove_all(directory, ignored);
         return ran;
     };
+    const auto first = [](const std::vector<std::string>& logged) {
+        const auto found = std::ranges::find_if(logged, [](const std::string& line) { return line.find("helper exited with code") != std::string::npos; });
+        return found != logged.end() ? *found : std::string();
+    };
     const auto logged = [&](std::string_view text) {
         return std::ranges::any_of(lines, [&](const std::string& line) { return line.find("0x1234 (5 SPIR-V words)") != std::string::npos && line.find(text) != std::string::npos; });
     };
@@ -115,6 +124,9 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     }), "the log does not say when the helper's second run started and how long it waited for host memory");
     Require(!logged("the helper starts"), "the log reported a wait before a first run that did not wait");
     Require(logged("helper exited with code") && logged("(host memory available 1 MiB)") && std::ranges::count_if(lines, [](const std::string& line) { return line.find("(host memory available 1 MiB)") != std::string::npos; }) == 2, "the log does not give the host memory when the helper ended silently and when its second run started");
+    Require(first(lines).find("host then: free physical ") != std::string::npos, "a helper's silent exit does not give the host's free physical memory, commit and job room at its end");
+    ran = run("steps-once", runs, error);
+    Require(ran && runs == 2, "a helper that printed its steps and then exited with code 1 and no reason was not run once more (" + std::to_string(runs) + " runs): " + error);
     ran = run("silent", runs, error);
     Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
     ran = run("message-once", runs, error);

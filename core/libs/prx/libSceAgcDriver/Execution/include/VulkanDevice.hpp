@@ -320,6 +320,7 @@ public:
     };
     static ComputePipelineCreation ComputePipelineCounts();
     static void SetComputeCreateHookForTest(void (*hook)(bool background));
+    static void SetStepHook(void (*hook)(const char* step));
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };

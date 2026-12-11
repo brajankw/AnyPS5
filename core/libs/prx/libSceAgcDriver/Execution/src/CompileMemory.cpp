@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include <algorithm>
 #include <sstream>
+#include <string>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -173,6 +174,41 @@ std::optional<std::uint64_t> HostCompileHeadroom() {
 #else
     return std::nullopt;
 #endif
+}
+
+std::string HostMemoryStateText() {
+    const auto mib = [](std::optional<std::uint64_t> bytes) { return bytes ? std::to_string(*bytes >> 20u) + " MiB" : std::string("unknown"); };
+    std::optional<std::uint64_t> freePhysical;
+    std::optional<std::uint64_t> commit;
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (::GlobalMemoryStatusEx(&status) != 0) freePhysical = status.ullAvailPhys;
+    PERFORMANCE_INFORMATION performance{};
+    if (::K32GetPerformanceInfo(&performance, sizeof(performance)) != 0) commit = static_cast<std::uint64_t>(performance.CommitLimit - std::min(performance.CommitLimit, performance.CommitTotal)) * performance.PageSize;
+    const auto job = jobCompileHeadroom();
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    std::string name;
+    std::uint64_t kilobytes = 0;
+    std::optional<std::uint64_t> limit;
+    std::optional<std::uint64_t> committed;
+    while (meminfo >> name >> kilobytes) {
+        if (name == "MemAvailable:") freePhysical = kilobytes * 1024u;
+        else if (name == "CommitLimit:") limit = kilobytes * 1024u;
+        else if (name == "Committed_AS:") committed = kilobytes * 1024u;
+        meminfo.ignore(64, '\n');
+    }
+    std::ifstream overcommit("/proc/sys/vm/overcommit_memory");
+    int mode = 0;
+    const bool enforced = (overcommit >> mode) && mode == 2;
+    if (enforced && limit && committed) commit = *limit - std::min(*limit, *committed);
+    const auto job = cgroupHeadroom();
+    if (!enforced) return "free physical " + mib(freePhysical) + ", commit available not enforced, job room " + (job ? mib(job) : std::string("unlimited"));
+#else
+    const std::optional<std::uint64_t> job;
+#endif
+    return "free physical " + mib(freePhysical) + ", commit available " + mib(commit) + ", job room " + (job ? mib(job) : std::string("unlimited"));
 }
 
 CompileMemory& PipelineCompileMemory(CompileMemory* override) {

@@ -15,8 +15,13 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_compute_compile_helper_failure_reason PROPERTIES TIMEOUT 60)
     add_test(NAME agc_driver_compute_compile_helper_once_more COMMAND agc_driver_compute_compile_helper_tests --silent-helper)
     set_tests_properties(agc_driver_compute_compile_helper_once_more PROPERTIES TIMEOUT 60)
+    add_test(NAME agc_compute_pipeline_replay_steps COMMAND ${CMAKE_COMMAND}
+            -DREPLAY=$<TARGET_FILE:agc_compute_pipeline_replay>
+            -DOUTPUT_ROOT=${CMAKE_CURRENT_BINARY_DIR}/capture-tests
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/ComputePipelineReplaySteps.cmake)
+    set_tests_properties(agc_compute_pipeline_replay_steps PROPERTIES TIMEOUT 90)
     if(WIN32)
-        set_tests_properties(agc_driver_compute_compile_helper agc_driver_compute_compile_helper_auto agc_driver_compute_compile_helper_off agc_driver_compute_compile_helper_failure_reason agc_driver_compute_compile_helper_once_more PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_compute_compile_helper agc_driver_compute_compile_helper_auto agc_driver_compute_compile_helper_off agc_driver_compute_compile_helper_failure_reason agc_driver_compute_compile_helper_once_more agc_compute_pipeline_replay_steps PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
