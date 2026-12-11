@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
@@ -363,6 +364,13 @@ void testAheadPrebuildMismatches() {
     check(held.use_count() == 1, "a request ahead kept its module alive until its dispatch ran");
     NoteAheadPrebuildUse(68u, 0x1000u, held.get());
     check(used() == usedStart + 4u, "a request ahead that kept no module was not compared with its dispatch");
+}
+
+void testDrawCacheEntryLimit() {
+    using AgcDriver::DriverDetail::Driver;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    check(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
+    check(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
 }
 
 void testHostCensus() {
@@ -3964,6 +3972,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {
             testSkippedDispatchCounts();
             std::puts("PM4 skipped dispatch count test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "draw-cache-entry-limit") {
+            testDrawCacheEntryLimit();
+            std::puts("PM4 draw cache entry limit test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "host-census") {
