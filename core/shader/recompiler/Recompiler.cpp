@@ -573,6 +573,39 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
 
 namespace {
 
+struct HeldCounters {
+    std::atomic<std::uint64_t> sources{0};
+    std::atomic<std::uint64_t> sourceBytes{0};
+    std::atomic<std::uint64_t> variants{0};
+    std::atomic<std::uint64_t> variantBytes{0};
+    std::atomic<std::uint64_t> variantMappedBytes{0};
+    std::atomic<std::int64_t> programs{0};
+    std::atomic<std::uint64_t> preparedPlans{0};
+    std::atomic<std::uint64_t> preparedPlanBytes{0};
+    std::atomic<std::uint64_t> preparedModules{0};
+    std::atomic<std::uint64_t> preparedModuleBytes{0};
+    std::atomic<std::uint64_t> registrationModules{0};
+    std::atomic<std::uint64_t> registrationModuleBytes{0};
+    std::atomic<std::uint64_t> specializedModules{0};
+    std::atomic<std::uint64_t> specializedModuleBytes{0};
+};
+
+HeldCounters& heldCounters() {
+    static auto* counters = new HeldCounters();
+    return *counters;
+}
+
+void noteHeld(std::atomic<std::uint64_t>& count, std::atomic<std::uint64_t>& bytes, std::uint64_t added) {
+    count.fetch_add(1, std::memory_order_relaxed);
+    bytes.fetch_add(added, std::memory_order_relaxed);
+}
+
+void releaseProgram(SourceEntry& source) {
+    if (source.program == nullptr) return;
+    heldCounters().programs.fetch_sub(1, std::memory_order_relaxed);
+    source.program.reset();
+}
+
 class PrimedSharedMutex : public std::shared_mutex {
 public:
     PrimedSharedMutex() {
@@ -791,6 +824,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
             source->code.assign(request.shader.code.begin(), request.shader.code.end());
             source->linkedCallFallbacks.assign(request.context.linkedCallFallbacks.begin(), request.context.linkedCallFallbacks.end());
             source->splitState.assign(request.context.splitState.begin(), request.context.splitState.end());
+            noteHeld(heldCounters().sources, heldCounters().sourceBytes, sizeof(SourceEntry) + key.size() * sizeof(std::uint64_t) + (source->code.capacity() + source->linkedCallFallbacks.capacity() + source->splitState.capacity()) * sizeof(std::uint32_t));
             auto& bucket = sources[key];
             if (!bucket.empty()) {
                 // A second entry under one key is a code hash collision (or the unhashed key with
@@ -832,6 +866,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
                     source->plan = std::move(resource.plan);
                     if (!hasPreparedArtifact && std::ranges::none_of(source->variants, [&](const auto& variant) { return sameLayout(variant->layout, request.layout); })) {
                         resource.program->ReleaseUseArena();
+                        if (source->program == nullptr) heldCounters().programs.fetch_add(1, std::memory_order_relaxed);
                         source->program = std::move(resource.program);
                     }
                 } catch (...) {
@@ -1521,7 +1556,12 @@ SpecializedSpirv registrationModule(std::uint64_t variantId, std::span<const std
     if (entry == nullptr) {
         std::unique_lock lock(mutex);
         const auto found = modules.find(key);
-        entry = found != modules.end() ? found->second : modules.emplace(key, std::make_shared<RegistrationModuleEntry>()).first->second;
+        if (found != modules.end()) {
+            entry = found->second;
+        } else {
+            entry = modules.emplace(key, std::make_shared<RegistrationModuleEntry>()).first->second;
+            noteHeld(heldCounters().registrationModules, heldCounters().registrationModuleBytes, sizeof(RegistrationModuleEntry) + key.size() * sizeof(std::uint64_t));
+        }
     }
     SharedSpirv built;
     runOnce(*entry, [&] {
@@ -1576,7 +1616,12 @@ std::shared_ptr<PreparedBindingPlan> preparedBindingPlan(const CompiledVariant& 
     if (plan == nullptr) {
         std::unique_lock lock(mutex);
         const auto found = plans.find(key);
-        plan = found != plans.end() ? found->second : plans.emplace(key, std::make_shared<PreparedBindingPlan>()).first->second;
+        if (found != plans.end()) {
+            plan = found->second;
+        } else {
+            plan = plans.emplace(key, std::make_shared<PreparedBindingPlan>()).first->second;
+            noteHeld(heldCounters().preparedPlans, heldCounters().preparedPlanBytes, sizeof(PreparedBindingPlan) + key.size() * sizeof(std::uint64_t));
+        }
     }
     runOnce(*plan, [&] {
         try {
@@ -1673,6 +1718,7 @@ SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::s
         auto fresh = std::make_shared<SpecializedModuleEntry>();
         std::unique_lock lock(mutex);
         const auto [found, created] = modules.try_emplace(key, std::move(fresh));
+        if (created) noteHeld(heldCounters().specializedModules, heldCounters().specializedModuleBytes, sizeof(SpecializedModuleEntry) + key.size() * sizeof(std::uint64_t));
         if (created && trace) {
             auto fewest = std::numeric_limits<std::size_t>::max();
             for (auto other = modules.lower_bound(std::vector<std::uint64_t>{key.front()}); other != modules.end() && other->first.front() == key.front(); ++other) {
@@ -1891,7 +1937,12 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         if (entry == nullptr) {
             std::unique_lock lock(plan->mutex);
             const auto found = plan->modules.find(moduleKey);
-            entry = found != plan->modules.end() ? found->second : plan->modules.emplace(moduleKey, std::make_shared<PreparedModuleEntry>()).first->second;
+            if (found != plan->modules.end()) {
+                entry = found->second;
+            } else {
+                entry = plan->modules.emplace(moduleKey, std::make_shared<PreparedModuleEntry>()).first->second;
+                noteHeld(heldCounters().preparedModules, heldCounters().preparedModuleBytes, sizeof(PreparedModuleEntry) + moduleKey.size() * sizeof(moduleKey[0]));
+            }
         }
         const auto specialize = [&] {
             auto constants = plan->bindings.specialization;
@@ -2161,7 +2212,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             auto compiled = [&] {
                 if (layoutPair && preparation != nullptr) return CountedCompile([&] { return PreparedInterface::Compile(source, request, *preparation, &emissionFailure); });
                 auto program = source.program != nullptr ? std::move(*source.program) : PrepareResourceProgram(request, preparation);
-                source.program.reset();
+                releaseProgram(source);
                 return CountedCompile([&] { return compileVariant(request, std::move(program), &emissionFailure); });
             }();
             variant = std::make_shared<const CompiledVariant>(std::move(compiled));
@@ -2175,8 +2226,11 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
             else ShaderDiskCache::Store(std::move(diskKey), variant);
         }
     }
-    source.program.reset();
+    releaseProgram(source);
     source.variants.push_back(variant);
+    const auto spirvBytes = static_cast<std::uint64_t>(variant->artifact.spirv.size()) * sizeof(std::uint32_t);
+    noteHeld(heldCounters().variants, heldCounters().variantBytes, sizeof(CompiledVariant) + (variant->artifact.spirv.Mapped() ? 0u : spirvBytes));
+    if (variant->artifact.spirv.Mapped()) heldCounters().variantMappedBytes.fetch_add(spirvBytes, std::memory_order_relaxed);
     return variant;
 }
 
@@ -2210,7 +2264,7 @@ RecompileResult recompileOnce(const RecompileRequest& request) {
         materializer.Materialize(*acquirePlan(request, source, true), runtime, snapshot);
     } catch (...) {
         std::lock_guard lock(source->mutex);
-        source->program.reset();
+        releaseProgram(*source);
         throw;
     }
     return materializeVariant(*source, request, snapshot);
@@ -3306,6 +3360,13 @@ SpecializedWordsCounters SpecializedWordsTotals() {
     auto& counts = specializedWordsCounts();
     const auto pending = counts.reloadedPending.load(std::memory_order_relaxed);
     return {counts.rebuilt.load(std::memory_order_relaxed), counts.reloadedFile.load(std::memory_order_relaxed) + pending, counts.reloadedBytes.load(std::memory_order_relaxed), pending, counts.diskMisses.load(std::memory_order_relaxed), counts.mismatches.load(std::memory_order_relaxed)};
+}
+
+RecompilerHeldTotals RecompilerHeld() {
+    const auto& counters = heldCounters();
+    const auto load = [](const std::atomic<std::uint64_t>& value) { return value.load(std::memory_order_relaxed); };
+    const auto programs = counters.programs.load(std::memory_order_relaxed);
+    return {load(counters.sources), load(counters.sourceBytes), load(counters.variants), load(counters.variantBytes), load(counters.variantMappedBytes), static_cast<std::uint64_t>(std::max<std::int64_t>(programs, 0)), load(counters.preparedPlans), load(counters.preparedPlanBytes), load(counters.preparedModules), load(counters.preparedModuleBytes), load(counters.registrationModules), load(counters.registrationModuleBytes), load(counters.specializedModules), load(counters.specializedModuleBytes)};
 }
 
 ResourcePlanCounters ResourcePlanTotals() {

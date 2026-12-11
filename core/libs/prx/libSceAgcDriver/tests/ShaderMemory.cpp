@@ -720,6 +720,18 @@ void verifyResultMemoTableSize() {
     for (std::uint32_t value = 7100u; value < 7200u; ++value) require(compileResultMemoPixel(value), "result memo table size: a growing table lost a recent result");
 }
 
+void verifyRecompilerHeld() {
+    using namespace ShaderRecompiler;
+    const auto before = RecompilerHeld();
+    require(!compileResultMemoPixel(9001u), "recompiler held: the first compile of a shader hit the memo");
+    const auto after = RecompilerHeld();
+    require(after.sources == before.sources + 1u && after.sourceBytes > before.sourceBytes, "recompiler held: compiling a new shader did not count its source entry and its bytes");
+    require(after.variants == before.variants + 1u && after.variantBytes > before.variantBytes + 4u * 5u, "recompiler held: compiling a new shader did not count its variant and the SPIR-V it owns");
+    require(compileResultMemoPixel(9001u), "recompiler held: the second compile of a shader missed the memo");
+    const auto again = RecompilerHeld();
+    require(again.sources == after.sources && again.variants == after.variants && again.sourceBytes == after.sourceBytes, "recompiler held: a memo hit counted another source or variant");
+}
+
 void verifyResultMemoWays() {
     using namespace ShaderRecompiler;
     static constexpr std::array<std::uint32_t, 17> colliding{
@@ -15233,6 +15245,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-budget-masked") {
             verifyResultMemoBudgetMasked();
             std::cout << "The result memo budget counts and trims the masked table's entries\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--recompiler-held") {
+            verifyRecompilerHeld();
+            std::cout << "The recompiler counts the source entries and variants it holds\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-table-size") {

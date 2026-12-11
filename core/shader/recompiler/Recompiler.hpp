@@ -1084,6 +1084,23 @@ struct ResourcePlanCounters {
 };
 void SetResourcePlanBudget(std::uint64_t bytes);
 [[nodiscard]] ResourcePlanCounters ResourcePlanTotals();
+struct RecompilerHeldTotals {
+    std::uint64_t sources = 0;
+    std::uint64_t sourceBytes = 0;
+    std::uint64_t variants = 0;
+    std::uint64_t variantBytes = 0;
+    std::uint64_t variantMappedBytes = 0;
+    std::uint64_t programs = 0;
+    std::uint64_t preparedPlans = 0;
+    std::uint64_t preparedPlanBytes = 0;
+    std::uint64_t preparedModules = 0;
+    std::uint64_t preparedModuleBytes = 0;
+    std::uint64_t registrationModules = 0;
+    std::uint64_t registrationModuleBytes = 0;
+    std::uint64_t specializedModules = 0;
+    std::uint64_t specializedModuleBytes = 0;
+};
+[[nodiscard]] RecompilerHeldTotals RecompilerHeld();
 struct ResourcePlanInterval {
     std::uint64_t reloads = 0;
     std::uint64_t evictions = 0;

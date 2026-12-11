@@ -698,6 +698,11 @@ std::string HostMemoryLine(const HostMemorySample& sample) {
     line += ", result memo " + mib(sample.resultMemoBytes) + " in tables of " + mib(sample.resultMemoTableBytes) + ", resource plans " + std::to_string(sample.resourcePlans) + " " + mib(sample.resourcePlanBytes);
     line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views; SPIR-V taken out of the working set after module creation " + mib(sample.spirvReleasedBytes) + " in " + std::to_string(sample.spirvReleases) + " releases, " + std::to_string(sample.spirvReleaseRefusals) + " not file-backed), host imports " + mib(sample.hostImportBytes) + " (guest memory" + (sample.hostImportCensus.empty() ? std::string() : "; " + sample.hostImportCensus) + ")";
     if (!sample.pipelineMemory.empty()) line += "; " + sample.pipelineMemory;
+    if (sample.recompilerHeld) {
+        const auto& held = *sample.recompilerHeld;
+        const auto count = [](std::uint64_t value) { return std::to_string(value); };
+        line += "; recompiler maps (not subtracted; entries, keys, code and own SPIR-V counted when made): " + count(held.sources) + " sources " + mib(held.sourceBytes) + ", " + count(held.variants) + " variants " + mib(held.variantBytes) + " (SPIR-V in file views " + mib(held.variantMappedBytes) + " more), " + count(held.programs) + " IR programs held, " + count(held.preparedPlans) + " prepared binding plans " + mib(held.preparedPlanBytes) + ", " + count(held.preparedModules) + " prepared modules " + mib(held.preparedModuleBytes) + ", " + count(held.registrationModules) + " registration modules " + mib(held.registrationModuleBytes) + ", " + count(held.specializedModules) + " specialized modules " + mib(held.specializedModuleBytes);
+    }
     const auto remainder = HostMemoryRemainder(sample);
     if (!remainder) {
         line += "; remainder unknown";
@@ -813,6 +818,7 @@ HostMemorySample SampleHostMemory() {
     sample.spirvReleasedBytes = released.bytes;
     sample.spirvReleaseRefusals = released.refused;
     sample.pipelineMemory = Graphics::FormatPipelineMemory(Graphics::PipelineMemory());
+    sample.recompilerHeld = ShaderRecompiler::RecompilerHeld();
     const auto guest = SampleGuestArena();
     sample.guestPrivateBytes = guest.privateBytes;
     sample.guestMappedBytes = guest.mappedBytes;

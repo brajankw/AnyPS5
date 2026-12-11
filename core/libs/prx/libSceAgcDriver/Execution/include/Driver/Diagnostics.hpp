@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DIAGNOSTICS_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/QueueState.hpp"
+#include "Recompiler.hpp"
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -221,6 +222,7 @@ struct HostMemorySample {
     std::uint64_t spirvReleasedBytes = 0;
     std::uint64_t spirvReleaseRefusals = 0;
     std::string pipelineMemory;
+    std::optional<ShaderRecompiler::RecompilerHeldTotals> recompilerHeld;
 };
 
 std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample);
