@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -72,7 +73,8 @@ struct DriverTestAccess {
         auto phaseLap = lap;
         std::array<double, DriverPhaseCount> phases{};
         DispatchPhaseTiming timing{false, lap, phases, phaseLap};
-        driver.lookupDispatch(shader.codeAddress, submission, 14u, false, false, false, request.context.memory, timing, phases, result, kept, captured, words, data, cached, validated, missed, differing);
+        SlowDispatchLookup slow;
+        driver.lookupDispatch(shader.codeAddress, submission, 14u, false, false, false, request.context.memory, timing, phases, result, kept, captured, words, data, cached, validated, missed, differing, slow);
         if (retained != nullptr) *retained = captured;
         if (liveWords != nullptr) {
             if (!data) throw std::runtime_error("the verifier test did not get a data hit");

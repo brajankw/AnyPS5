@@ -160,6 +160,40 @@ private:
 
 void NoteMaterialize(std::uint64_t program, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request, double ms);
 
+struct SlowDispatchLookup {
+    std::uint64_t program = 0;
+    double drainMs = 0.0;
+    const char* drainSite = nullptr;
+    std::size_t queuedItems = 0;
+    bool committerRunning = false;
+    const char* committerKind = "";
+    double committerMs = 0.0;
+    double lookupMs = 0.0;
+    bool entryFound = false;
+    std::size_t variants = 0;
+    std::size_t compared = 0;
+    std::uint64_t runs = 0;
+    std::uint64_t bytes = 0;
+    const char* outcome = "";
+};
+
+constexpr double SlowDispatchLookupMs = 100.0;
+std::string SlowDispatchLookupLine(const SlowDispatchLookup& slow, std::uint64_t suppressed);
+
+class SlowLineLimiter {
+public:
+    explicit SlowLineLimiter(std::chrono::steady_clock::duration interval);
+    std::optional<std::uint64_t> Allow(std::chrono::steady_clock::time_point now);
+
+private:
+    std::mutex mutex;
+    std::chrono::steady_clock::duration interval;
+    std::optional<std::chrono::steady_clock::time_point> last;
+    std::uint64_t suppressed = 0;
+};
+
+void NoteSlowDispatchLookup(const SlowDispatchLookup& slow);
+
 class SlidingWaitBudget {
 public:
     using Clock = std::chrono::steady_clock;

@@ -89,6 +89,13 @@ public:
     static std::uint64_t HeldReadQueries();
     void ReleaseRunningReads();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);
+    struct RunningCommit {
+        bool running = false;
+        CommitKind kind = CommitKind::Other;
+        double ms = 0.0;
+    };
+    RunningCommit Running() const;
+    static const char* KindName(CommitKind kind);
 
     static bool MetadataPassesPipelined();
     static void CountPipelinedMetadataPass();
@@ -132,6 +139,8 @@ private:
     std::atomic<std::uint64_t> drainWaits{0};
     std::atomic<std::uint64_t> decodeDrains{0};
     std::atomic<std::uint64_t> decodeDrainSkips{0};
+    std::atomic<std::uint8_t> runningKind{0};
+    std::atomic<std::int64_t> runningSince{0};
     std::uint64_t reportedDecodeDrains = 0;
     std::uint64_t reportedDecodeDrainSkips = 0;
     std::uint32_t producersWaiting = 0;

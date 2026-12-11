@@ -694,6 +694,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     bool lateItem = false;
     bool recipeLess = false;
     const char* drainSite = "cache_miss";
+    SlowDispatchLookup slowLookup;
     if (pipelineCandidate) {
         std::vector<ShaderRecompiler::MemoryRegion> reads;
         bool entryFound = false;
@@ -717,8 +718,20 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!readsClear) NoteItemFallback(ItemFallback::Reads);
             drainSite = "reads_queued";
         }
-        if (!readsClear && !lateItem && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+        if (!readsClear && !lateItem && DrawPipeline::Queue0().Busy()) {
+            auto& pipeline = DrawPipeline::Queue0();
+            const auto running = pipeline.Running();
+            slowLookup.drainSite = drainSite;
+            slowLookup.queuedItems = pipeline.Outstanding();
+            slowLookup.committerRunning = running.running;
+            slowLookup.committerKind = DrawPipeline::KindName(running.kind);
+            slowLookup.committerMs = running.ms;
+            const auto drainStarted = std::chrono::steady_clock::now();
+            pipeline.Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+            slowLookup.drainMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drainStarted).count();
+        }
     }
+    phaseTiming.Phase(PhaseDrain);
     if (fromAhead) {
         compiledResult = std::move(ahead.compiledResult);
         keepVariant = std::move(ahead.keepVariant);
@@ -738,8 +751,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         groupStats.ageMaxMs = std::max(groupStats.ageMaxMs, age);
         phaseTiming.Phase(PhaseLookup);
     } else {
-        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
+        const auto lookupStarted = std::chrono::steady_clock::now();
+        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering, slowLookup);
+        slowLookup.lookupMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lookupStarted).count();
     }
+    slowLookup.program = address;
+    NoteSlowDispatchLookup(slowLookup);
     timing.Mark("lookup_cache");
     std::vector<DrawPipeline::Range> itemWrites;
     bool pipelined = false;

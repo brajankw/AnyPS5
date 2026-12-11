@@ -629,6 +629,41 @@ std::string MaterializeLog::Line(const Counts& counts) {
     return line + tail;
 }
 
+std::string SlowDispatchLookupLine(const SlowDispatchLookup& slow, std::uint64_t suppressed) {
+    char drain[256];
+    if (slow.drainSite != nullptr) {
+        char committer[96] = "the committer was idle";
+        if (slow.committerRunning) std::snprintf(committer, sizeof(committer), "the committer had run a %s commit for %.1f ms", slow.committerKind, slow.committerMs);
+        std::snprintf(drain, sizeof(drain), "waited %.1f ms draining the queue-0 draw pipeline (site %s, %zu commits outstanding; when the drain began %s)", slow.drainMs, slow.drainSite, slow.queuedItems, committer);
+    } else {
+        std::snprintf(drain, sizeof(drain), "drained nothing");
+    }
+    char lookup[256];
+    if (slow.entryFound) std::snprintf(lookup, sizeof(lookup), "an entry of %zu variants, %zu compared over %llu runs and %llu bytes, outcome %s", slow.variants, slow.compared, static_cast<unsigned long long>(slow.runs), static_cast<unsigned long long>(slow.bytes), slow.outcome);
+    else std::snprintf(lookup, sizeof(lookup), "no entry");
+    char line[768];
+    std::snprintf(line, sizeof(line), "[dispatch-lookup] program 0x%llx: %.1f ms before its cache answer; it %s, then the lookup took %.1f ms and found %s%s\n", static_cast<unsigned long long>(slow.program), slow.drainMs + slow.lookupMs, drain, slow.lookupMs, lookup, suppressed != 0 ? (" (" + std::to_string(suppressed) + " slow lookups not printed since the last line)").c_str() : "");
+    return line;
+}
+
+SlowLineLimiter::SlowLineLimiter(std::chrono::steady_clock::duration interval) : interval(interval) {}
+
+std::optional<std::uint64_t> SlowLineLimiter::Allow(std::chrono::steady_clock::time_point now) {
+    std::lock_guard lock(mutex);
+    if (last && now - *last < interval) {
+        ++suppressed;
+        return std::nullopt;
+    }
+    last = now;
+    return std::exchange(suppressed, 0);
+}
+
+void NoteSlowDispatchLookup(const SlowDispatchLookup& slow) {
+    static SlowLineLimiter limiter(std::chrono::seconds(1));
+    if (slow.drainMs + slow.lookupMs < SlowDispatchLookupMs) return;
+    if (const auto suppressed = limiter.Allow(std::chrono::steady_clock::now())) AgcDriver::ProfilePrint_nid_no_patch("%s", SlowDispatchLookupLine(slow, *suppressed).c_str());
+}
+
 void NoteMaterialize(std::uint64_t program, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request, double ms) {
     static MaterializeLog log(8192);
     static std::atomic<std::chrono::steady_clock::rep> nextReport{0};

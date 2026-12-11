@@ -659,6 +659,8 @@ void DrawPipeline::run() {
             if (items.empty()) break;
             commit = stopped ? nullptr : &items.front().commit;
             isDraw = items.front().draw;
+            runningKind.store(static_cast<std::uint8_t>(items.front().kind), std::memory_order_relaxed);
+            runningSince.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
         }
         const auto start = commitClock(timed);
         std::exception_ptr fatal;
@@ -677,6 +679,7 @@ void DrawPipeline::run() {
             fatal = std::current_exception();
         }
         const auto spent = timed ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(commitClock(timed) - start).count()) : 0u;
+        runningSince.store(0, std::memory_order_release);
         if (fatal != nullptr && !stopped) {
             stopped = true;
             if (!shutdown) Driver::Get().ReportFailure(fatal);
@@ -705,6 +708,18 @@ void DrawPipeline::run() {
         if (emptied && this == &Queue0()) Driver::Get().WakeDormantQueue0();
     }
     runningCommitters.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+DrawPipeline::RunningCommit DrawPipeline::Running() const {
+    const auto since = runningSince.load(std::memory_order_acquire);
+    if (since == 0) return {};
+    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch().count() - since;
+    return {true, static_cast<CommitKind>(runningKind.load(std::memory_order_relaxed)), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::duration(std::max<std::int64_t>(elapsed, 0))).count()};
+}
+
+const char* DrawPipeline::KindName(CommitKind kind) {
+    const auto index = static_cast<std::size_t>(kind);
+    return index < KindNames.size() ? KindNames[index] : "other";
 }
 
 void DrawPipeline::Stop() {

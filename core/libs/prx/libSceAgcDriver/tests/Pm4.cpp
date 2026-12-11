@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchTiming.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -361,6 +362,41 @@ void testAheadPrebuildMismatches() {
     check(held.use_count() == 1, "a request ahead kept its module alive until its dispatch ran");
     NoteAheadPrebuildUse(68u, 0x1000u, held.get());
     check(used() == usedStart + 4u, "a request ahead that kept no module was not compared with its dispatch");
+}
+
+void testSlowDispatchLookup() {
+    using namespace AgcDriver::DriverDetail;
+    SlowDispatchLookup slow;
+    slow.program = 0x4000u;
+    slow.drainMs = 2500.0;
+    slow.drainSite = "cache_miss";
+    slow.queuedItems = 7u;
+    slow.committerRunning = true;
+    slow.committerKind = AgcDriver::DriverDetail::DrawPipeline::KindName(AgcDriver::DriverDetail::DrawPipeline::CommitKind::IndirectDraw);
+    slow.committerMs = 2400.0;
+    slow.lookupMs = 0.5;
+    auto line = SlowDispatchLookupLine(slow, 0u);
+    check(line.find("program 0x4000") != std::string::npos && line.find("2500.5 ms before its cache answer") != std::string::npos, (std::string("the slow lookup line does not give the program and the whole wait: ") + line).c_str());
+    check(line.find("waited 2500.0 ms draining the queue-0 draw pipeline (site cache_miss, 7 commits outstanding; when the drain began the committer had run a indirect commit for 2400.0 ms)") != std::string::npos && line.find("found no entry") != std::string::npos, (std::string("the slow lookup line does not say what the drain waited on: ") + line).c_str());
+    slow.drainSite = nullptr;
+    slow.drainMs = 0.0;
+    slow.lookupMs = 150.0;
+    slow.entryFound = true;
+    slow.variants = 3u;
+    slow.compared = 2u;
+    slow.runs = 266u;
+    slow.bytes = 1048576u;
+    slow.outcome = "differing";
+    line = SlowDispatchLookupLine(slow, 4u);
+    check(line.find("drained nothing") != std::string::npos && line.find("an entry of 3 variants, 2 compared over 266 runs and 1048576 bytes, outcome differing") != std::string::npos && line.find("(4 slow lookups not printed since the last line)") != std::string::npos, (std::string("the slow lookup line does not count the entry's validation: ") + line).c_str());
+    SlowLineLimiter limiter(std::chrono::seconds(1));
+    const auto start = std::chrono::steady_clock::now();
+    const auto first = limiter.Allow(start);
+    const auto second = limiter.Allow(start + std::chrono::milliseconds(200));
+    const auto third = limiter.Allow(start + std::chrono::milliseconds(700));
+    const auto fourth = limiter.Allow(start + std::chrono::milliseconds(1100));
+    check(first == std::optional<std::uint64_t>(0u) && !second && !third && fourth == std::optional<std::uint64_t>(2u), "the slow line limiter did not allow one line a second and count the ones it held back");
+    check(std::string_view(AgcDriver::DriverDetail::DriverPhaseNames[AgcDriver::DriverDetail::PhaseDrain]) == "queued-draw drain", "the dispatch phases do not name the queued-draw drain apart from the lookup");
 }
 
 void testMaterializeLog() {
@@ -3864,6 +3900,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {
             testSkippedDispatchCounts();
             std::puts("PM4 skipped dispatch count test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "slow-dispatch-lookup") {
+            testSlowDispatchLookup();
+            std::puts("PM4 slow dispatch lookup test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "materialize-log") {

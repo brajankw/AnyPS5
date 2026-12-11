@@ -1,11 +1,33 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
 
-void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering) {
+namespace {
+
+const char* EntryOutcomeName(EntryOutcome outcome) {
+    switch (outcome) {
+        case EntryOutcome::Equal: return "equal";
+        case EntryOutcome::EqualData: return "equal but for data words";
+        case EntryOutcome::Differing: return "differing";
+        case EntryOutcome::QueuedStores: return "queued stores over the captured memory";
+        case EntryOutcome::Inaccessible: return "captured page not mapped";
+        case EntryOutcome::QueuedLabel: return "queued label";
+        case EntryOutcome::FlushingImage: return "image being stored";
+        case EntryOutcome::PublishMoved: return "publish generation moved";
+        case EntryOutcome::PendingMoved: return "pending serial moved";
+        case EntryOutcome::ForgetMoved: return "forget serial moved";
+        case EntryOutcome::Count: break;
+    }
+    return "unknown";
+}
+
+}
+
+void Driver::lookupDispatch(std::uint64_t address, const Submission& submission, std::uint64_t key, bool noDispatchCache, bool traceCache, bool profile, std::span<const ShaderRecompiler::MemoryRegion> memory, DispatchPhaseTiming& phaseTiming, std::array<double, DriverPhaseCount>& phaseMs, std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::shared_ptr<DispatchVariant>& keepVariant, std::vector<ShaderRecompiler::MemoryRegion>& captured, std::vector<std::uint32_t>& liveWords, bool& dataHit, bool& cached, bool& validated, std::shared_ptr<DispatchEntry>& missedEntry, bool& missedDiffering, SlowDispatchLookup& slow) {
     if (!noDispatchCache) {
 
         static const bool validateUnlocked = std::getenv("APS5_NO_UNLOCKED_VALIDATE") == nullptr;
@@ -16,9 +38,11 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
         if (entry == nullptr) ++entryCounters.absent;
         if (validateUnlocked) cacheLock.unlock();
         phaseTiming.Phase(PhaseLookup);
+        slow.entryFound = entry != nullptr;
         if (entry != nullptr) {
             validated = true;
             const auto& variants = entry->variants;
+            slow.variants = variants.size();
 
             std::shared_ptr<DispatchVariant> variant;
             std::size_t rank = 0;
@@ -42,6 +66,8 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                     regions.clear();
                     appendEntryRegions(*variants[i], regions);
                     ++compared;
+                    slow.runs += regions.size();
+                    for (const auto& region : regions) slow.bytes += region.bytes.size();
                     auto result = validateVariant(address, submission.queue, *variants[i], regions, imagesFlushed, runsSynced, sampling, &liveData);
 
                     if (gateRetry() && (result == EntryOutcome::PublishMoved || result == EntryOutcome::PendingMoved)) {
@@ -64,6 +90,8 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 if (!current) variant.reset();
                 if (variant != nullptr) {
                     compared = 1;
+                    slow.runs += variant->spans.size();
+                    for (const auto& span : variant->spans) slow.bytes += span.second;
                     current = true;
                     for (const auto& [begin, bytes] : variant->spans) {
                         GuestMemory::CollectWrites(begin, bytes);
@@ -109,6 +137,8 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
             counters.retriesEqual += retriesEqual;
             counters.retriesMoved += retriesMoved;
             counters.variantsCompared += compared;
+            slow.compared = compared;
+            slow.outcome = EntryOutcomeName(outcome);
             switch (outcome) {
                 case EntryOutcome::Equal: ++counters.equal; break;
                 case EntryOutcome::EqualData: ++counters.equal; break;
