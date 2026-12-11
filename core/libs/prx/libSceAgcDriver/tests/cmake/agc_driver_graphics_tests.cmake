@@ -4,6 +4,7 @@ add_test_executable(agc_driver_pm4_tests EXCLUDE_FROM_ALL
 
 target_include_directories(agc_driver_pm4_tests PRIVATE
         ${LIBS_INCLUDE_DIR}
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
 )
 
 target_link_libraries(agc_driver_pm4_tests PRIVATE
