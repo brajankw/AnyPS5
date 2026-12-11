@@ -1070,6 +1070,14 @@ struct MeshOutputBudget {
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
 void SetResultMemoBudget(std::uint64_t bytes);
+struct ResultMemoCounts {
+    std::uint64_t hits = 0;
+    std::uint64_t patched = 0;
+    std::uint64_t misses = 0;
+    std::uint64_t tablePatches = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] ResultMemoCounts ResultMemoTotals();
 [[nodiscard]] std::uint64_t ResultMemoBytes();
 [[nodiscard]] std::uint64_t ResultMemoTableBytes();
 [[nodiscard]] std::uint64_t ResultMemoBudget();

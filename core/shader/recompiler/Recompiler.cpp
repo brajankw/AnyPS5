@@ -506,6 +506,8 @@ struct MemoPatch {
     std::vector<std::uint32_t> userWords;
     std::uint32_t shaderData = NoBinding;
     std::uint32_t flattenedSrt = NoBinding;
+    std::vector<std::pair<std::uint32_t, PreparedDescriptorBinding>> tableBindings;
+    bool tables = false;
     bool pushData = false;
     bool valid = false;
 };
@@ -517,6 +519,7 @@ struct ResultMemoEntry {
     std::uint64_t used = 0;
     std::shared_ptr<const MemoPatch> patch;
     std::uint64_t bytes = 0;
+    std::uint64_t tables = 0;
 };
 
 struct EmissionFailure {
@@ -1767,6 +1770,11 @@ const ResourceSnapshot& mergeTargetImage(const CompiledVariant& variant, const R
     return merged;
 }
 
+bool MaskedTableMemo() {
+    static const bool masked = std::getenv("APS5_NO_MASKED_TABLE_MEMO") == nullptr;
+    return masked;
+}
+
 void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const CompiledVariant& variant) {
     const auto& layout = variant.bindings.layout;
     patch = {};
@@ -1785,8 +1793,11 @@ void recordMemoPatch(MemoPatch& patch, const DescriptorBindingPlan& plan, const 
             patch.flattenedSrt = position;
         } else if (binding.descriptor.role == DescriptorRole::ShaderData) {
             patch.shaderData = position;
+        } else if (binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable || binding.descriptor.role == DescriptorRole::SamplerTable || binding.descriptor.role == DescriptorRole::ImageTableMap) {
+            patch.tableBindings.push_back({position, binding});
         }
     }
+    patch.tables = MaskedTableMemo() && (!patch.tableBindings.empty() || variant.artifact.bindlessHeap);
     patch.pushData = layout.UsesPushData();
     if (patch.pushData || plan.storageData) {
         for (const auto reg : layout.userDataRegisters) patch.userWords.push_back(reg - variant.info.userDataBase);
@@ -1824,6 +1835,22 @@ bool declaresAtomicLockTable(std::span<const std::uint32_t> words) {
         cursor += count;
     }
     return false;
+}
+
+void applyResolvedTables(RecompileResult& result, const ResolvedImageTables& tables, const ResourceSnapshot& snapshot) {
+    result.imageTablePoison.clear();
+    result.imageTableRanges.clear();
+    result.imageTableReadRanges.clear();
+    result.imageTableShader = 0;
+    result.imageTableFaults = 0;
+    if (tables.map.empty()) return;
+    result.imageTablePoison.reserve(tables.poison.size());
+    for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
+    result.imageTableRanges = snapshot.tables.ranges;
+    result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
+    for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
+    result.imageTableShader = snapshot.tables.shader;
+    result.imageTableFaults = tables.faults;
 }
 
 RecompileResult materializeResult(const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured, bool registrationDefaults = false, MemoPatch* patch = nullptr) {
@@ -2049,15 +2076,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     result.shaderDataUserWords = std::move(bindings.shaderDataUserWords);
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
-    if (!tables.map.empty()) {
-        result.imageTablePoison.reserve(tables.poison.size());
-        for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
-        result.imageTableRanges = snapshot.tables.ranges;
-        result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
-        for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
-        result.imageTableShader = snapshot.tables.shader;
-        result.imageTableFaults = tables.faults;
-    }
+    applyResolvedTables(result, tables, snapshot);
     dumpFinalSpirv(request, result);
     if (artifact.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
     return result;
@@ -2325,7 +2344,7 @@ void growMemoTable(ResultMemoTable& table) {
 }
 
 struct ResultMemoCounters {
-    std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0}, ghostHits{0}, growths{0};
+    std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0}, ghostHits{0}, growths{0}, tablePatches{0};
     std::atomic<std::int64_t> lastReport{0};
     std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
 };
@@ -2370,6 +2389,97 @@ void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const Resou
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
 }
 
+std::uint64_t tablesHash(const ImageTableSnapshot& tables) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    const auto mixColumn = [&](const ImageTableColumnSnapshot& column) {
+        mix(column.base);
+        mix(column.size);
+        mix(column.records);
+        mix(column.keys);
+        mix(column.fault);
+        mix((column.outside ? 1u : 0u) | (column.nested ? 2u : 0u) | (column.pointerKeyed ? 4u : 0u) | (column.pointer ? 8u : 0u) | (column.indirect ? 16u : 0u));
+        mix(column.pointers.Hash());
+        mix(column.codes.Hash());
+        mix(column.words.Hash());
+        mix(column.readRanges.Hash());
+        mix(column.addend);
+        mix(column.stride);
+        mix(column.offset);
+        mix(column.dwords);
+        mix(column.addresses.size());
+        for (const auto address : column.addresses) mix(address);
+        mix(column.resourceViews.size());
+        for (const auto& view : column.resourceViews) {
+            mix(view.resource);
+            mix(view.words.Hash());
+            mix(view.identities.size());
+            for (const auto& identity : view.identities) {
+                mix(identity.resource);
+                mix(identity.record);
+                mix(identity.address);
+                mix(identity.rangeAddress);
+                mix(identity.rangeBytes);
+                mix(identity.allocationAddress);
+                mix(identity.allocationBytes);
+                mix(identity.backingSerial);
+                mix(identity.generation);
+                mix((identity.hasRange ? 1u : 0u) | (identity.readable ? 2u : 0u) | (identity.writable ? 4u : 0u) | (identity.gpu ? 8u : 0u));
+                for (const auto word : identity.provenance.dwords) mix(word);
+                for (const auto word : identity.effective.dwords) mix(word);
+            }
+        }
+    };
+    mix(tables.shader);
+    mix(tables.tables.size());
+    for (const auto& column : tables.tables) mixColumn(column);
+    mix(tables.nested.size());
+    for (const auto& column : tables.nested) mixColumn(column);
+    mix(tables.ranges.size());
+    for (const auto& [base, size] : tables.ranges) {
+        mix(base);
+        mix(size);
+    }
+    return hash;
+}
+
+void applyTablePatch(RecompileResult& result, const MemoPatch& patch, const CompiledVariant& variant, const RecompileRequest& request, const ResourceSnapshot& captured) {
+    ResourceSnapshot merged;
+    const auto& snapshot = mergeTargetImage(variant, request, captured, false, merged);
+    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, variant.artifact.variantId);
+    for (const auto& [position, entry] : patch.tableBindings) {
+        auto physical = entry.descriptor;
+        DescriptorBindingBuilder::PopulateTableBinding(physical, entry, *resolved);
+        auto& binding = result.bindings.at(position);
+        if (binding.role != physical.role || binding.binding != physical.binding) throw std::runtime_error("a patched image table binding moved");
+        binding = std::move(physical);
+    }
+    applyResolvedTables(result, *resolved, snapshot);
+    if (variant.artifact.bindlessHeap) result.bindlessTables = ResourceMaterializer::BindlessTables(variant.info.info, variant.info.stage, snapshot);
+}
+
+const char* patchedTableDifference(const RecompileResult& patched, const RecompileResult& full) {
+    for (std::size_t index = 0; index < patched.bindings.size() && index < full.bindings.size(); ++index) {
+        const auto& left = patched.bindings[index];
+        const auto& right = full.bindings[index];
+        if (left.imageShapes != right.imageShapes || left.imageDepthCompare != right.imageDepthCompare || left.imageWritten != right.imageWritten || left.imageAtomic != right.imageAtomic || left.imageAtomic64 != right.imageAtomic64 || left.imageUintStorage != right.imageUintStorage || left.imageSamplers != right.imageSamplers || left.samplerDepthCompare != right.samplerDepthCompare) return "binding image and sampler properties";
+    }
+    if (patched.imageTableRanges != full.imageTableRanges) return "image table ranges";
+    if (patched.imageTableReadRanges != full.imageTableReadRanges) return "image table read ranges";
+    if (patched.imageTableShader != full.imageTableShader || patched.imageTableFaults != full.imageTableFaults) return "image table faults";
+    if (patched.imageTablePoison.size() != full.imageTablePoison.size()) return "image table poison";
+    for (std::size_t index = 0; index < patched.imageTablePoison.size(); ++index) {
+        const auto& left = patched.imageTablePoison[index];
+        const auto& right = full.imageTablePoison[index];
+        if (left.words != right.words || left.dwordCount != right.dwordCount || left.resource != right.resource || left.reason != right.reason) return "image table poison";
+    }
+    if (patched.bindlessTables != full.bindlessTables) return "bindless tables";
+    return nullptr;
+}
+
 const char* patchedResultDifference(const RecompileResult& patched, const RecompileResult& full) {
     if (patched.bindings.size() != full.bindings.size()) return "binding count";
     if (patched.pushConstants != full.pushConstants) return "push constants";
@@ -2386,6 +2496,7 @@ const char* patchedResultDifference(const RecompileResult& patched, const Recomp
         if (left.role != right.role || left.binding != right.binding || left.count != right.count) return "binding shape";
         if (left.guestDescriptor != right.guestDescriptor) return "binding words";
     }
+    if (const auto* tables = patchedTableDifference(patched, full)) return tables;
     if (patched.vertexAttributes.size() != full.vertexAttributes.size()) return "vertex attribute count";
     for (std::size_t index = 0; index < patched.vertexAttributes.size(); ++index) {
         const auto& left = patched.vertexAttributes[index];
@@ -2666,8 +2777,9 @@ void reportResultMemo() {
     const auto patching = counters.patchNanoseconds.exchange(0, std::memory_order_relaxed);
     const auto mismatches = counters.mismatches.exchange(0, std::memory_order_relaxed);
     const auto ghostHits = counters.ghostHits.exchange(0, std::memory_order_relaxed);
+    const auto tablePatches = counters.tablePatches.exchange(0, std::memory_order_relaxed);
     const auto total = static_cast<double>(hits + patched + misses);
-    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total, %llu evictions, %llu patch mismatches, %llu trimmed, %llu misses of trimmed results; %llu results held, %.1f MiB of a %.1f MiB budget (%llu growths)\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(ghostHits), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resultMemoBudget()) / 1048576.0, static_cast<unsigned long long>(counters.growths.load(std::memory_order_relaxed)));
+    ProfileLine("[recompile] result memo (10 s): %llu hits, %llu patched, %llu misses (%.1f%% hits, %.1f%% patched), Populate %.1f us per miss / %.1f ms in total, patch %.1f us each / %.1f ms in total (%llu rebuilt their image tables%s), %llu evictions, %llu patch mismatches, %llu trimmed, %llu misses of trimmed results; %llu results held, %.1f MiB of a %.1f MiB budget (%llu growths)\n", static_cast<unsigned long long>(hits), static_cast<unsigned long long>(patched), static_cast<unsigned long long>(misses), total != 0.0 ? 100.0 * static_cast<double>(hits) / total : 0.0, total != 0.0 ? 100.0 * static_cast<double>(patched) / total : 0.0, misses != 0 ? static_cast<double>(populate) / 1000.0 / static_cast<double>(misses) : 0.0, static_cast<double>(populate) / 1e6, patched != 0 ? static_cast<double>(patching) / 1000.0 / static_cast<double>(patched) : 0.0, static_cast<double>(patching) / 1e6, static_cast<unsigned long long>(tablePatches), MaskedTableMemo() ? "" : ", tables kept exact by APS5_NO_MASKED_TABLE_MEMO", static_cast<unsigned long long>(evictions), static_cast<unsigned long long>(mismatches), static_cast<unsigned long long>(trimmed), static_cast<unsigned long long>(ghostHits), static_cast<unsigned long long>(counters.heldEntries.load(std::memory_order_relaxed)), static_cast<double>(counters.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resultMemoBudget()) / 1048576.0, static_cast<unsigned long long>(counters.growths.load(std::memory_order_relaxed)));
     auto& plans = resourcePlans();
     const auto interval = TakeResourcePlanInterval();
     ProfileLine("[recompile] resource plans (10 s): %llu reloaded, %llu evicted; %llu plans held, %.1f MiB of a %.1f MiB budget\n", static_cast<unsigned long long>(interval.reloads), static_cast<unsigned long long>(interval.evictions), static_cast<unsigned long long>(plans.heldPlans.load(std::memory_order_relaxed)), static_cast<double>(plans.heldBytes.load(std::memory_order_relaxed)) / 1048576.0, static_cast<double>(resourcePlanBudgetBytes().load(std::memory_order_relaxed)) / 1048576.0);
@@ -2753,28 +2865,34 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
     mix(snapshot.uniformFill.value);
     const auto& tables = snapshot.tables;
     mix(tables.shader);
-    const auto mixTable = [&](const ImageTableColumnSnapshot& table) {
-        mix(table.base);
-        mix(table.size);
-        mix(table.records);
-        mix(table.keys);
-        mix(table.fault);
-        mix(table.outside ? 1u : 0u);
-        mix(table.nested ? 1u : 0u);
-        mix(table.pointerKeyed ? 1u : 0u);
-        mix(table.pointers.Hash());
-        mix(table.codes.Hash());
-        mix(table.words.Hash());
-        mix(table.readRanges.Hash());
-    };
-    mix(tables.tables.size());
-    for (const auto& table : tables.tables) mixTable(table);
-    mix(tables.nested.size());
-    for (const auto& table : tables.nested) mixTable(table);
-    mix(tables.ranges.size());
-    for (const auto& [base, size] : tables.ranges) {
-        mix(base);
-        mix(size);
+    if (masked && MaskedTableMemo()) {
+        mix(tables.tables.size());
+        mix(tables.nested.size());
+        mix(tables.ranges.size());
+    } else {
+        const auto mixTable = [&](const ImageTableColumnSnapshot& table) {
+            mix(table.base);
+            mix(table.size);
+            mix(table.records);
+            mix(table.keys);
+            mix(table.fault);
+            mix(table.outside ? 1u : 0u);
+            mix(table.nested ? 1u : 0u);
+            mix(table.pointerKeyed ? 1u : 0u);
+            mix(table.pointers.Hash());
+            mix(table.codes.Hash());
+            mix(table.words.Hash());
+            mix(table.readRanges.Hash());
+        };
+        mix(tables.tables.size());
+        for (const auto& table : tables.tables) mixTable(table);
+        mix(tables.nested.size());
+        for (const auto& table : tables.nested) mixTable(table);
+        mix(tables.ranges.size());
+        for (const auto& [base, size] : tables.ranges) {
+            mix(base);
+            mix(size);
+        }
     }
     for (const auto threads : partialThreads(request)) mix(threads);
     mix(request.layout.pushConstantOffsetBytes);
@@ -2860,6 +2978,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     const auto maskedIndex = (variantId * 0x9e3779b97f4a7c15ull) ^ maskedHash;
     std::shared_ptr<const RecompileResult> donor;
     std::shared_ptr<const MemoPatch> donorPatch;
+    std::uint64_t donorTables = 0;
     if (masking) {
         std::unique_lock lock(source.mutex, std::defer_lock);
         if (!acquire(lock)) return nullptr;
@@ -2870,6 +2989,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
                 entry.used = nextMemoUse();
                 donor = entry.result;
                 donorPatch = entry.patch;
+                donorTables = entry.tables;
                 break;
             }
         }
@@ -2881,6 +3001,10 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     if (donor != nullptr) {
         result = std::make_shared<RecompileResult>(*donor);
         applyMemoPatch(*result, *donorPatch, snapshot);
+        if (donorPatch->tables && donorTables != tablesHash(snapshot.tables)) {
+            applyTablePatch(*result, *donorPatch, *variant, request, snapshot);
+            counters.tablePatches.fetch_add(1, std::memory_order_relaxed);
+        }
         if (VerifyMaskedResultMemo()) verifyPatchedResult(*result, materializeResult(*variant, request, snapshot, false, nullptr), variantId);
         if (profile) counters.patchNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count()), std::memory_order_relaxed);
         counters.patched.fetch_add(1, std::memory_order_relaxed);
@@ -2899,7 +3023,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         return shared;
     }
     const auto bytes = resultBytes(*shared);
-    const auto insert = [&](std::unique_ptr<ResultMemoTable>& table, std::uint64_t at, std::uint64_t key, std::shared_ptr<const MemoPatch> recipe, bool count) {
+    const auto insert = [&](std::unique_ptr<ResultMemoTable>& table, std::uint64_t at, std::uint64_t key, std::shared_ptr<const MemoPatch> recipe, bool count, std::uint64_t tables) {
         if (table == nullptr) {
             table = std::make_unique<ResultMemoTable>();
             if (source.memo == nullptr || source.maskedMemo == nullptr) {
@@ -2930,15 +3054,15 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
             counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
         }
         const auto held = bytes + (recipe != nullptr ? patchBytes(*recipe) : 0u);
-        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), held};
+        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), held, tables};
         counters.heldBytes.fetch_add(held, std::memory_order_relaxed);
         counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
         return shared;
     };
     {
         std::lock_guard lock(source.mutex);
-        shared = insert(source.memo, index, hash, nullptr, true);
-        if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
+        shared = insert(source.memo, index, hash, nullptr, true, 0u);
+        if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false, patch->tables ? tablesHash(snapshot.tables) : 0u));
     }
     forgetTrimmedResult({variantId, hash, false});
     if (patch != nullptr && patch->valid) forgetTrimmedResult({variantId, maskedHash, true});
@@ -3313,6 +3437,11 @@ void SetResultMemoBudget(std::uint64_t bytes) {
 void SetResultMemoTrimHook(std::function<void()> hook) {
     std::lock_guard lock(resultMemoTrimMutex());
     resultMemoTrimHook() = std::move(hook);
+}
+
+ResultMemoCounts ResultMemoTotals() {
+    const auto& counters = resultMemoCounters();
+    return {counters.hits.load(std::memory_order_relaxed), counters.patched.load(std::memory_order_relaxed), counters.misses.load(std::memory_order_relaxed), counters.tablePatches.load(std::memory_order_relaxed), counters.mismatches.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResultMemoBytes() {

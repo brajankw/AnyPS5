@@ -25,6 +25,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+#include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -324,6 +325,42 @@ void TableRelocation(const GuestBlock& block) {
     Require(counts.relocationHits == 0, "image table relocation: a dispatch whose moved SRT names another table reused the entry: " + describe(counts));
     Require(shifted != expected, "image table relocation: a dispatch through a table shifted by one record wrote what the first table holds");
     std::printf("image table relocation (%s%s): %s\n", enabled ? "on" : "off", verify ? ", verified" : "", describe(since({}, Driver::Get().DispatchCacheCounters())).c_str());
+}
+
+void TableMemo(const GuestBlock& block) {
+    const bool masked = std::getenv("APS5_NO_MASKED_TABLE_MEMO") == nullptr && std::getenv("APS5_NO_MASKED_RESULT_MEMO") == nullptr;
+    constexpr std::size_t OutputBytes = 256;
+    constexpr std::size_t Moves = 3;
+    auto* output = block.Bytes(OutputOffset);
+    for (std::uint32_t record = 0; record < 1024u; ++record) SetRecord(block, record, Aliases * (1u + record % 15u));
+    for (std::size_t slot = 1; slot <= Moves + 1u; ++slot) {
+        auto* srt = reinterpret_cast<std::uint32_t*>(block.Bytes(SrtOffset + slot * SrtBytes));
+        const auto heap = V(block.At(HeapOffset + (slot - 1u) * Stride), Stride, Records - static_cast<std::uint32_t>(slot - 1u));
+        std::copy(heap.begin(), heap.end(), srt);
+    }
+    const auto run = [&](std::size_t slot) {
+        std::memset(output, 0, OutputBytes);
+        Dispatch(block, slot);
+        AgcDriver::GuestMemory::FlushGpuWrites(block.At(OutputOffset), OutputBytes);
+        return std::vector<std::uint8_t>(output, output + OutputBytes);
+    };
+    const auto first = run(1);
+    const auto before = ShaderRecompiler::ResultMemoTotals();
+    std::vector<std::vector<std::uint8_t>> moved;
+    for (std::size_t slot = 2; slot <= Moves + 1u; ++slot) moved.push_back(run(slot));
+    const auto after = ShaderRecompiler::ResultMemoTotals();
+    const auto patched = after.patched - before.patched;
+    const auto tables = after.tablePatches - before.tablePatches;
+    const auto misses = after.misses - before.misses;
+    const auto counts = std::to_string(patched) + " patched (" + std::to_string(tables) + " rebuilding their tables), " + std::to_string(misses) + " misses, " + std::to_string(after.hits - before.hits) + " hits, " + std::to_string(after.mismatches - before.mismatches) + " patch mismatches";
+    std::printf("image table memo (%s): %s\n", masked ? "tables masked" : "tables exact", counts.c_str());
+    Require(after.mismatches == before.mismatches, "image table memo: a patched result differs from materializing it in full: " + counts);
+    if (masked) Require(tables == Moves && patched >= Moves, "image table memo: dispatches whose table moved were not served by patching a result: " + counts);
+    else Require(tables == 0u && misses >= Moves, "image table memo: with APS5_NO_MASKED_TABLE_MEMO a dispatch whose table moved was patched: " + counts);
+    for (std::size_t index = 0; index < moved.size(); ++index) {
+        Require(moved[index] != first, "image table memo: the dispatch through the table moved by " + std::to_string(index + 1u) + " records wrote what the first table holds");
+        Require(std::ranges::any_of(moved[index], [](std::uint8_t byte) { return byte != 0u; }), "image table memo: the dispatch through the moved table wrote nothing");
+    }
 }
 
 void Draw(const GuestBlock& block, std::size_t key) {
@@ -645,6 +682,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--vouched-lookups") {
             VouchedLookups(block);
             AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--table-memo") {
+            TableMemo(block);
+            AgcDriverShutdown_nid_postfix();
+            std::puts("image table memo test passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--table-relocation") {
