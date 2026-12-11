@@ -121,6 +121,7 @@ std::uint64_t Driver::submitFlipWork(std::uint32_t queue, SubmitCause cause) {
 }
 
 void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, std::span<const std::uint64_t> labelWrites, const std::shared_ptr<SubmissionProgress>& progress, const std::shared_ptr<FlipWork>& flipWork) {
+    StartHostMemoryReporter();
     struct Complete {
         Driver& driver;
         std::uint64_t serial, received;

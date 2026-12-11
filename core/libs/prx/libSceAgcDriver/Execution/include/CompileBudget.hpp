@@ -366,6 +366,11 @@ public:
         return retries;
     }
 
+    std::pair<std::uint64_t, std::uint64_t> InFlight() const {
+        std::lock_guard lock(mutex);
+        return {background + foreground, backgroundBytes + foregroundBytes};
+    }
+
     std::string RoomText() const {
         const auto available = headroom ? headroom() : std::nullopt;
         const auto job = jobHeadroom ? jobHeadroom() : std::nullopt;

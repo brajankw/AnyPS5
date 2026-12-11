@@ -263,6 +263,7 @@ void Driver::stop() {
     DrawPipeline::Queue0().ReleaseRetired();
     DrawFinisher::Get().ReleaseRan();
     StopWorkerSampler();
+    StopHostMemoryReporter();
     CloseSkippedPrebuilds();
     CloseRegistrationPreparation();
     Graphics::StopPipelineLibraryWorker();

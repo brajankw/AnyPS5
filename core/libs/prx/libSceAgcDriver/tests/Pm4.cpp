@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -362,6 +363,37 @@ void testAheadPrebuildMismatches() {
     check(held.use_count() == 1, "a request ahead kept its module alive until its dispatch ran");
     NoteAheadPrebuildUse(68u, 0x1000u, held.get());
     check(used() == usedStart + 4u, "a request ahead that kept no module was not compared with its dispatch");
+}
+
+void testHostMemoryLine() {
+    using namespace AgcDriver::DriverDetail;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    HostMemorySample sample;
+    sample.privateBytes = 20000 * MiB;
+    sample.workingSetBytes = 18000 * MiB;
+    sample.guestPrivateBytes = 9000 * MiB;
+    sample.guestMappedBytes = 500 * MiB;
+    sample.guestRegions = 42;
+    sample.dispatchEntries = 8192;
+    sample.dispatchBytes = 700 * MiB;
+    sample.drawEntries = 100;
+    sample.drawBytes = 250 * MiB;
+    sample.compilesInFlight = 2;
+    sample.compileChargedBytes = 50 * MiB;
+    sample.queuedCommits = 17;
+    sample.journalLoadedBytes = 56 * MiB;
+    sample.diskCacheMappedBytes = 3000 * MiB;
+    sample.hostImportBytes = 1200 * MiB;
+    check(HostMemoryRemainder(sample) == std::optional<std::int64_t>(static_cast<std::int64_t>(10000 * MiB)), "the host memory remainder is not private bytes minus guest private bytes, the two caches and the compiles in flight");
+    const auto line = HostMemoryLine(sample);
+    for (const char* part : {"private 20000 MiB", "working set 18000 MiB", "guest arena committed 9000 MiB private and 500 MiB mapped in 42 regions", "dispatch cache 8192 entries 700 MiB", "draw cache 100 entries 250 MiB", "compiles in flight 2 charged 50 MiB", "queue-0 commits outstanding 17", "pipeline journal loaded 56 MiB", "shader disk cache mapped 3000 MiB", "host imports 1200 MiB", "remainder 10000 MiB"}) {
+        check(line.find(part) != std::string::npos, (std::string("the host memory line lacks \"") + part + "\": " + line).c_str());
+    }
+    sample.guestPrivateBytes.reset();
+    check(!HostMemoryRemainder(sample) && HostMemoryLine(sample).find("remainder unknown") != std::string::npos, "the host memory line gave a remainder without the guest's private bytes");
+    check(AgcDriver::ReadProcessWorkingSetBytes().value_or(0) > 0 && AgcDriver::ReadProcessPrivateBytes().value_or(0) > 0, "the process private or working-set bytes could not be read");
+    const auto live = SampleHostMemory();
+    check(live.privateBytes.value_or(0) > 0 && live.workingSetBytes.value_or(0) > 0 && HostMemoryLine(live).find("[host-memory] (10 s): private ") == 0, "sampling the process did not give its private and working-set bytes");
 }
 
 void testSlowDispatchLookup() {
@@ -3900,6 +3932,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {
             testSkippedDispatchCounts();
             std::puts("PM4 skipped dispatch count test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "host-memory-line") {
+            testHostMemoryLine();
+            std::puts("PM4 host memory line test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "slow-dispatch-lookup") {

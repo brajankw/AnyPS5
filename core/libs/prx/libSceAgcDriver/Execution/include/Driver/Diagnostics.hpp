@@ -194,6 +194,31 @@ private:
 
 void NoteSlowDispatchLookup(const SlowDispatchLookup& slow);
 
+struct HostMemorySample {
+    std::optional<std::uint64_t> privateBytes;
+    std::optional<std::uint64_t> workingSetBytes;
+    std::optional<std::uint64_t> guestPrivateBytes;
+    std::uint64_t guestMappedBytes = 0;
+    std::uint64_t guestRegions = 0;
+    std::uint64_t dispatchEntries = 0;
+    std::uint64_t dispatchBytes = 0;
+    std::uint64_t drawEntries = 0;
+    std::uint64_t drawBytes = 0;
+    std::uint64_t compilesInFlight = 0;
+    std::uint64_t compileChargedBytes = 0;
+    std::uint64_t queuedCommits = 0;
+    std::uint64_t journalLoadedBytes = 0;
+    std::uint64_t diskCacheMappedBytes = 0;
+    std::uint64_t hostImportBytes = 0;
+};
+
+std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample);
+std::string HostMemoryLine(const HostMemorySample& sample);
+bool HostMemoryLineEnabled();
+HostMemorySample SampleHostMemory();
+void StartHostMemoryReporter();
+void StopHostMemoryReporter();
+
 class SlidingWaitBudget {
 public:
     using Clock = std::chrono::steady_clock;

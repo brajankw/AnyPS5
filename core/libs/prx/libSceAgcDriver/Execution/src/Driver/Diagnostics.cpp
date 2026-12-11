@@ -28,6 +28,20 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <condition_variable>
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "ShaderDiskCache.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace AgcDriver::DriverDetail {
 
@@ -662,6 +676,140 @@ void NoteSlowDispatchLookup(const SlowDispatchLookup& slow) {
     static SlowLineLimiter limiter(std::chrono::seconds(1));
     if (slow.drainMs + slow.lookupMs < SlowDispatchLookupMs) return;
     if (const auto suppressed = limiter.Allow(std::chrono::steady_clock::now())) AgcDriver::ProfilePrint_nid_no_patch("%s", SlowDispatchLookupLine(slow, *suppressed).c_str());
+}
+
+std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample) {
+    if (!sample.privateBytes || !sample.guestPrivateBytes) return std::nullopt;
+    const auto counted = *sample.guestPrivateBytes + sample.dispatchBytes + sample.drawBytes + sample.compileChargedBytes;
+    return static_cast<std::int64_t>(*sample.privateBytes) - static_cast<std::int64_t>(counted);
+}
+
+std::string HostMemoryLine(const HostMemorySample& sample) {
+    const auto mib = [](std::optional<std::uint64_t> bytes) { return bytes ? std::to_string(*bytes >> 20u) + " MiB" : std::string("unknown"); };
+    std::string line = "[host-memory] (10 s): private " + mib(sample.privateBytes) + ", working set " + mib(sample.workingSetBytes);
+    line += "; guest arena committed " + mib(sample.guestPrivateBytes) + " private and " + mib(sample.guestMappedBytes) + " mapped in " + std::to_string(sample.guestRegions) + " regions";
+    line += "; dispatch cache " + std::to_string(sample.dispatchEntries) + " entries " + mib(sample.dispatchBytes);
+    line += ", draw cache " + std::to_string(sample.drawEntries) + " entries " + mib(sample.drawBytes);
+    line += ", compiles in flight " + std::to_string(sample.compilesInFlight) + " charged " + mib(sample.compileChargedBytes);
+    line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views), host imports " + mib(sample.hostImportBytes) + " (guest memory)";
+    const auto remainder = HostMemoryRemainder(sample);
+    if (!remainder) {
+        line += "; remainder unknown";
+    } else {
+        line += "; remainder " + std::to_string(*remainder / (std::int64_t{1} << 20)) + " MiB";
+    }
+    line += " (private minus guest private minus the caches and compiles above; it holds the recompiler's result memo and resource plans, which the [recompile] lines give, the Vulkan driver's pipelines and pipeline cache, and everything not counted)\n";
+    return line;
+}
+
+bool HostMemoryLineEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_HOST_MEMORY_LINE");
+        return text != nullptr && *text != '\0' && *text != '0';
+    }();
+    return enabled;
+}
+
+namespace {
+
+struct GuestCommit {
+    std::optional<std::uint64_t> privateBytes;
+    std::uint64_t mappedBytes = 0;
+    std::uint64_t regions = 0;
+};
+
+GuestCommit SampleGuestArena() {
+    GuestCommit commit;
+#ifdef _WIN32
+    std::uintptr_t base = 0;
+    std::size_t bytes = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &bytes);
+    if (base == 0 || bytes == 0) return commit;
+    std::uint64_t privateBytes = 0;
+    for (auto at = base; at < base + bytes;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) == 0 || info.RegionSize == 0) break;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+        const auto end = std::min<std::uintptr_t>(regionEnd, base + bytes);
+        if (info.State == MEM_COMMIT) {
+            if (info.Type == MEM_PRIVATE) privateBytes += end - at;
+            else commit.mappedBytes += end - at;
+        }
+        ++commit.regions;
+        at = end;
+    }
+    commit.privateBytes = privateBytes;
+#endif
+    return commit;
+}
+
+struct HostMemoryReporter {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stopping = false;
+    std::thread thread;
+};
+
+HostMemoryReporter& hostMemoryReporter() {
+    static auto* reporter = new HostMemoryReporter();
+    return *reporter;
+}
+
+
+}
+
+HostMemorySample SampleHostMemory() {
+    HostMemorySample sample;
+    sample.privateBytes = ReadProcessPrivateBytes();
+    sample.workingSetBytes = ReadProcessWorkingSetBytes();
+    const auto guest = SampleGuestArena();
+    sample.guestPrivateBytes = guest.privateBytes;
+    sample.guestMappedBytes = guest.mappedBytes;
+    sample.guestRegions = guest.regions;
+    auto& driver = Driver::Get();
+    const auto dispatch = driver.DispatchCacheSize();
+    sample.dispatchEntries = dispatch.entries;
+    sample.dispatchBytes = dispatch.variantBytes;
+    const auto draw = driver.DrawCacheSize();
+    sample.drawEntries = draw.entries;
+    sample.drawBytes = draw.variantBytes;
+    const auto [compiles, charged] = PipelineCompileMemory().InFlight();
+    sample.compilesInFlight = compiles;
+    sample.compileChargedBytes = charged;
+    sample.queuedCommits = DrawPipeline::Queue0().Outstanding();
+    sample.journalLoadedBytes = Graphics::PipelineJournalTotals().loadedBytes;
+    sample.diskCacheMappedBytes = ShaderRecompiler::ShaderDiskCache::MappedBytes();
+    sample.hostImportBytes = Graphics::HostImportLiveBytes();
+    return sample;
+}
+
+void StartHostMemoryReporter() {
+    if (!HostMemoryLineEnabled()) return;
+    static std::once_flag started;
+    std::call_once(started, [] {
+        auto& reporter = hostMemoryReporter();
+        reporter.thread = std::thread([&reporter] {
+            std::unique_lock lock(reporter.mutex);
+            while (!reporter.wake.wait_for(lock, std::chrono::seconds(10), [&] { return reporter.stopping; })) {
+                lock.unlock();
+                try {
+                    AgcDriver::ProfilePrint_nid_no_patch("%s", HostMemoryLine(SampleHostMemory()).c_str());
+                } catch (const std::exception&) {
+                }
+                lock.lock();
+            }
+        });
+    });
+}
+
+void StopHostMemoryReporter() {
+    auto& reporter = hostMemoryReporter();
+    {
+        std::lock_guard lock(reporter.mutex);
+        reporter.stopping = true;
+    }
+    reporter.wake.notify_all();
+    if (reporter.thread.joinable()) reporter.thread.join();
 }
 
 void NoteMaterialize(std::uint64_t program, const ShaderRecompiler::ResourceSnapshot& snapshot, const ShaderRecompiler::RecompileRequest& request, double ms) {
