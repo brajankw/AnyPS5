@@ -425,6 +425,11 @@ struct AddressCopy {
     bool overBudget = false;
 };
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit);
+struct AddressCopyBudgetCounts {
+    std::uint64_t lastResortImports = 0;
+    std::uint64_t overflows = 0;
+};
+AddressCopyBudgetCounts AddressCopyBudgetCounters();
 
 class AddressCopyCounters {
 public:

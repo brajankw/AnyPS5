@@ -498,6 +498,7 @@ struct HostImports {
     std::uint64_t previousFrameFloor = 0;
     std::uint64_t framesEnded = 0;
     bool mirrorsYield = false;
+    bool lastResort = false;
     std::array<HostImportRequesterCounts, ImportRequesterCount> counts{};
     VkPhysicalDevice reportedDevice = VK_NULL_HANDLE;
     std::chrono::steady_clock::time_point reportedAt{};
@@ -2107,6 +2108,7 @@ bool hasFrameHistory(const HostImports& state) {
 
 bool evictable(const HostImports& state, const HostImport& entry) {
     if (pointerHeld(state, entry)) return false;
+    if (state.lastResort) return true;
     if (state.mirrorsYield && mirrorStandsIn(entry)) return true;
     if (!hasFrameHistory(state)) return effectiveUse(state, entry) + ProtectedUses < state.useCounter;
     return effectiveUse(state, entry) < state.previousFrameFloor;
@@ -2127,8 +2129,23 @@ struct MirrorsYield {
     MirrorsYield& operator=(const MirrorsYield&) = delete;
 };
 
+struct LastResort {
+    HostImports& state;
+    explicit LastResort(HostImports& state) : state(state) {
+        state.lastResort = true;
+    }
+    ~LastResort() {
+        state.lastResort = false;
+    }
+    LastResort(const LastResort&) = delete;
+    LastResort& operator=(const LastResort&) = delete;
+};
+
+std::atomic<std::uint64_t> lastResortImports{0};
+std::atomic<std::uint64_t> addressCopyOverflows{0};
+
 bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& refusal, std::uint64_t budget) {
-    return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
+    return !state.lastResort && refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
 void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
@@ -4980,6 +4997,10 @@ std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t l
     return message;
 }
 
+AddressCopyBudgetCounts AddressCopyBudgetCounters() {
+    return {lastResortImports.load(std::memory_order_relaxed), addressCopyOverflows.load(std::memory_order_relaxed)};
+}
+
 MirrorStats MirrorCounters() {
     auto& state = Mirrors();
     std::lock_guard lock(state.mutex);
@@ -6479,6 +6500,18 @@ void GuestBufferMemory::AcquireRegistered() {
                     const MirrorsYield yield(state, state.buildFloor);
                     entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, true);
                 }
+                if (entry == nullptr) {
+                    const LastResort resort(state);
+                    entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, true);
+                    if (entry != nullptr) {
+                        lastResortImports.fetch_add(1, std::memory_order_relaxed);
+                        static auto lastResortReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+                        if (std::chrono::steady_clock::now() - lastResortReport > std::chrono::seconds(10)) {
+                            lastResortReport = std::chrono::steady_clock::now();
+                            std::fprintf(stderr, "[gpu] host import budget: 0x%llx+0x%llx imported by evicting imports the current or the previous frame used, as no older import could make room and copying it would pass APS5_ADDRESS_COPY_MAX_MIB (%llu so far)\n", static_cast<unsigned long long>(range->address), static_cast<unsigned long long>(range->bytes), static_cast<unsigned long long>(lastResortImports.load(std::memory_order_relaxed)));
+                        }
+                    }
+                }
                 if (entry != nullptr) {
                     covering = entry;
                     coveredBegin = entry->base;
@@ -6513,9 +6546,12 @@ void GuestBufferMemory::AcquireRegistered() {
             AddressCopyCounters::ThisThread().Count(copied);
         }
         if (const auto overflow = AddressCopyOverflow(std::move(copies), cap); !overflow.empty()) {
-            std::fprintf(stderr, "FATAL: %s\n", overflow.c_str());
-            std::fflush(stderr);
-            std::abort();
+            const auto overflows = addressCopyOverflows.fetch_add(1, std::memory_order_relaxed) + 1;
+            static std::atomic<std::chrono::steady_clock::rep> nextOverflowReport{0};
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            if (auto due = nextOverflowReport.load(std::memory_order_relaxed); now >= due && nextOverflowReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[gpu] %s; copied anyway, which is slow (%llu builds past the cap so far)\n", overflow.c_str(), static_cast<unsigned long long>(overflows));
+            }
         }
         lap(timing.importsUs, at);
         if (addressSpaceCacheEnabled()) {
