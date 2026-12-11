@@ -206,6 +206,10 @@ struct HostMemorySample {
     std::uint64_t drawBytes = 0;
     std::uint64_t compilesInFlight = 0;
     std::uint64_t compileChargedBytes = 0;
+    std::uint64_t resultMemoBytes = 0;
+    std::uint64_t resultMemoTableBytes = 0;
+    std::uint64_t resourcePlanBytes = 0;
+    std::uint64_t resourcePlans = 0;
     std::uint64_t queuedCommits = 0;
     std::uint64_t journalLoadedBytes = 0;
     std::uint64_t diskCacheMappedBytes = 0;

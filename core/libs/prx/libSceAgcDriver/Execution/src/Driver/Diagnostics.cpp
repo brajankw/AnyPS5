@@ -680,7 +680,7 @@ void NoteSlowDispatchLookup(const SlowDispatchLookup& slow) {
 
 std::optional<std::int64_t> HostMemoryRemainder(const HostMemorySample& sample) {
     if (!sample.privateBytes || !sample.guestPrivateBytes) return std::nullopt;
-    const auto counted = *sample.guestPrivateBytes + sample.dispatchBytes + sample.drawBytes + sample.compileChargedBytes;
+    const auto counted = *sample.guestPrivateBytes + sample.dispatchBytes + sample.drawBytes + sample.compileChargedBytes + sample.resultMemoBytes + sample.resultMemoTableBytes + sample.resourcePlanBytes;
     return static_cast<std::int64_t>(*sample.privateBytes) - static_cast<std::int64_t>(counted);
 }
 
@@ -691,6 +691,7 @@ std::string HostMemoryLine(const HostMemorySample& sample) {
     line += "; dispatch cache " + std::to_string(sample.dispatchEntries) + " entries " + mib(sample.dispatchBytes);
     line += ", draw cache " + std::to_string(sample.drawEntries) + " entries " + mib(sample.drawBytes);
     line += ", compiles in flight " + std::to_string(sample.compilesInFlight) + " charged " + mib(sample.compileChargedBytes);
+    line += ", result memo " + mib(sample.resultMemoBytes) + " in tables of " + mib(sample.resultMemoTableBytes) + ", resource plans " + std::to_string(sample.resourcePlans) + " " + mib(sample.resourcePlanBytes);
     line += "; not subtracted: queue-0 commits outstanding " + std::to_string(sample.queuedCommits) + ", pipeline journal loaded " + mib(sample.journalLoadedBytes) + ", shader disk cache mapped " + mib(sample.diskCacheMappedBytes) + " (file views), host imports " + mib(sample.hostImportBytes) + " (guest memory)";
     const auto remainder = HostMemoryRemainder(sample);
     if (!remainder) {
@@ -698,7 +699,7 @@ std::string HostMemoryLine(const HostMemorySample& sample) {
     } else {
         line += "; remainder " + std::to_string(*remainder / (std::int64_t{1} << 20)) + " MiB";
     }
-    line += " (private minus guest private minus the caches and compiles above; it holds the recompiler's result memo and resource plans, which the [recompile] lines give, the Vulkan driver's pipelines and pipeline cache, and everything not counted)\n";
+    line += " (private minus guest private minus the caches, compiles, memo and plans above; it holds the Vulkan driver's pipelines and pipeline cache, the recompiler's sources, variants and prepared modules, and everything not counted)\n";
     return line;
 }
 
@@ -776,6 +777,11 @@ HostMemorySample SampleHostMemory() {
     const auto [compiles, charged] = PipelineCompileMemory().InFlight();
     sample.compilesInFlight = compiles;
     sample.compileChargedBytes = charged;
+    sample.resultMemoBytes = ShaderRecompiler::ResultMemoBytes();
+    sample.resultMemoTableBytes = ShaderRecompiler::ResultMemoTableBytes();
+    const auto plans = ShaderRecompiler::ResourcePlanTotals();
+    sample.resourcePlanBytes = plans.heldBytes;
+    sample.resourcePlans = plans.heldPlans;
     sample.queuedCommits = DrawPipeline::Queue0().Outstanding();
     sample.journalLoadedBytes = Graphics::PipelineJournalTotals().loadedBytes;
     sample.diskCacheMappedBytes = ShaderRecompiler::ShaderDiskCache::MappedBytes();

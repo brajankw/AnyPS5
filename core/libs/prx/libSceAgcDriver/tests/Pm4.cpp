@@ -380,13 +380,17 @@ void testHostMemoryLine() {
     sample.drawBytes = 250 * MiB;
     sample.compilesInFlight = 2;
     sample.compileChargedBytes = 50 * MiB;
+    sample.resultMemoBytes = 300 * MiB;
+    sample.resultMemoTableBytes = 20 * MiB;
+    sample.resourcePlanBytes = 680 * MiB;
+    sample.resourcePlans = 90;
     sample.queuedCommits = 17;
     sample.journalLoadedBytes = 56 * MiB;
     sample.diskCacheMappedBytes = 3000 * MiB;
     sample.hostImportBytes = 1200 * MiB;
-    check(HostMemoryRemainder(sample) == std::optional<std::int64_t>(static_cast<std::int64_t>(10000 * MiB)), "the host memory remainder is not private bytes minus guest private bytes, the two caches and the compiles in flight");
+    check(HostMemoryRemainder(sample) == std::optional<std::int64_t>(static_cast<std::int64_t>(9000 * MiB)), "the host memory remainder is not private bytes minus guest private bytes, the two caches, the compiles in flight, the result memo and its tables and the resource plans");
     const auto line = HostMemoryLine(sample);
-    for (const char* part : {"private 20000 MiB", "working set 18000 MiB", "guest arena committed 9000 MiB private and 500 MiB mapped in 42 regions", "dispatch cache 8192 entries 700 MiB", "draw cache 100 entries 250 MiB", "compiles in flight 2 charged 50 MiB", "queue-0 commits outstanding 17", "pipeline journal loaded 56 MiB", "shader disk cache mapped 3000 MiB", "host imports 1200 MiB", "remainder 10000 MiB"}) {
+    for (const char* part : {"private 20000 MiB", "working set 18000 MiB", "guest arena committed 9000 MiB private and 500 MiB mapped in 42 regions", "dispatch cache 8192 entries 700 MiB", "draw cache 100 entries 250 MiB", "compiles in flight 2 charged 50 MiB", "queue-0 commits outstanding 17", "pipeline journal loaded 56 MiB", "shader disk cache mapped 3000 MiB", "host imports 1200 MiB", "result memo 300 MiB in tables of 20 MiB", "resource plans 90 680 MiB", "remainder 9000 MiB"}) {
         check(line.find(part) != std::string::npos, (std::string("the host memory line lacks \"") + part + "\": " + line).c_str());
     }
     sample.guestPrivateBytes.reset();

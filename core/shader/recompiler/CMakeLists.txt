@@ -322,6 +322,9 @@ function(add_shader_recompiler target runtimeTarget)
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
             MetadataBytes
+            ResultMemoBytes
+            ResultMemoTableBytes
+            ResourcePlanTotals
             PrepareShader
             GetPreparedCode
             PreparedShaderInvocation::TryCreate
