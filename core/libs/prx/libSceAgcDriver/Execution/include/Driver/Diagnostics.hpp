@@ -223,6 +223,40 @@ HostMemorySample SampleHostMemory();
 void StartHostMemoryReporter();
 void StopHostMemoryReporter();
 
+enum class RegionKind : std::uint8_t { Private, Mapped, Image };
+
+struct AddressRegion {
+    std::uint64_t base = 0;
+    std::uint64_t bytes = 0;
+    RegionKind kind = RegionKind::Private;
+};
+
+constexpr std::size_t CensusSizeClasses = 5;
+constexpr std::size_t CensusLargest = 8;
+
+struct AddressCensus {
+    std::uint64_t regions = 0;
+    std::uint64_t arenaPrivate = 0;
+    std::uint64_t arenaMapped = 0;
+    std::uint64_t outsidePrivate = 0;
+    std::uint64_t outsideMapped = 0;
+    std::uint64_t image = 0;
+    std::array<std::uint64_t, CensusSizeClasses> privateClassBytes{};
+    std::array<std::uint64_t, CensusSizeClasses> privateClassRegions{};
+    std::vector<std::uint64_t> largestPrivate;
+    std::optional<std::uint64_t> heaps;
+    std::uint64_t heapCommitted = 0;
+    std::uint64_t heapAllocated = 0;
+    std::optional<std::uint64_t> privateResident;
+    std::optional<std::uint64_t> sharedResident;
+    std::uint64_t graphicsPipelines = 0;
+    double walkMs = 0.0;
+};
+
+AddressCensus CensusOfRegions(std::span<const AddressRegion> committed, std::uint64_t arenaBase, std::uint64_t arenaBytes);
+std::string HostCensusLine(const AddressCensus& census);
+AddressCensus TakeHostCensus();
+
 class SlidingWaitBudget {
 public:
     using Clock = std::chrono::steady_clock;

@@ -365,6 +365,34 @@ void testAheadPrebuildMismatches() {
     check(used() == usedStart + 4u, "a request ahead that kept no module was not compared with its dispatch");
 }
 
+void testHostCensus() {
+    using namespace AgcDriver::DriverDetail;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    const std::uint64_t arena = 0x100000000ull;
+    const std::vector<AddressRegion> regions{
+        {arena, 4096 * MiB, RegionKind::Private},
+        {arena + 4096 * MiB, 64 * MiB, RegionKind::Mapped},
+        {arena + 8192 * MiB - 2 * MiB, 4 * MiB, RegionKind::Private},
+        {0x10000ull, 512 * 1024, RegionKind::Private},
+        {0x200000ull, 8 * MiB, RegionKind::Private},
+        {0x40000000ull, 300 * MiB, RegionKind::Private},
+        {0x60000000ull, 2048 * MiB, RegionKind::Private},
+        {0x7000000000ull, 900 * MiB, RegionKind::Mapped},
+        {0x7100000000ull, 40 * MiB, RegionKind::Image},
+    };
+    const auto census = CensusOfRegions(regions, arena, 8192 * MiB);
+    check(census.regions == regions.size() && census.arenaPrivate == 4098 * MiB && census.arenaMapped == 64 * MiB, "the census did not count the guest arena's private and mapped bytes, a region crossing its end included");
+    check(census.outsidePrivate == 2 * MiB + 512 * 1024 + 8 * MiB + 300 * MiB + 2048 * MiB && census.outsideMapped == 900 * MiB && census.image == 40 * MiB, "the census did not count the private, mapped and image bytes outside the arena");
+    check(census.privateClassRegions == std::array<std::uint64_t, CensusSizeClasses>{1, 2, 0, 1, 1} && census.privateClassBytes[4] == 2048 * MiB && census.privateClassBytes[1] == 10 * MiB, "the census did not sort private regions outside the arena by size");
+    check(census.largestPrivate == std::vector<std::uint64_t>{2048 * MiB, 300 * MiB, 8 * MiB, 2 * MiB, 512 * 1024}, "the census did not keep the largest private regions outside the arena, largest first");
+    const auto line = HostCensusLine(census);
+    for (const char* part : {"[host-census] 9 committed regions", "guest arena 4098 MiB private and 64 MiB mapped", "outside it 2358 MiB private, 900 MiB mapped, 40 MiB in loaded images", "1 GiB or more 1 regions 2048 MiB", "largest private regions outside the arena: 2048 MiB, 300 MiB"}) {
+        check(line.find(part) != std::string::npos, (std::string("the census line lacks \"") + part + "\": " + line).c_str());
+    }
+    const auto live = TakeHostCensus();
+    check(live.regions != 0 && live.outsidePrivate != 0 && live.privateResident.value_or(0) != 0, "the census of this process found no committed private memory or no resident private bytes");
+}
+
 void testHostMemoryLine() {
     using namespace AgcDriver::DriverDetail;
     constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
@@ -3936,6 +3964,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "skipped-dispatch-counts") {
             testSkippedDispatchCounts();
             std::puts("PM4 skipped dispatch count test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "host-census") {
+            testHostCensus();
+            std::puts("PM4 host census test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "host-memory-line") {

@@ -28,6 +28,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <functional>
 #include <condition_variable>
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -41,6 +42,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace AgcDriver::DriverDetail {
@@ -789,6 +791,135 @@ HostMemorySample SampleHostMemory() {
     return sample;
 }
 
+AddressCensus CensusOfRegions(std::span<const AddressRegion> committed, std::uint64_t arenaBase, std::uint64_t arenaBytes) {
+    static constexpr std::array<std::uint64_t, CensusSizeClasses - 1> limits{std::uint64_t{1} << 20u, std::uint64_t{16} << 20u, std::uint64_t{256} << 20u, std::uint64_t{1} << 30u};
+    AddressCensus census;
+    census.regions = committed.size();
+    for (const auto& region : committed) {
+        const auto end = region.base + region.bytes;
+        const auto inside = region.base < arenaBase + arenaBytes && end > arenaBase ? std::min(end, arenaBase + arenaBytes) - std::max(region.base, arenaBase) : 0u;
+        const auto outside = region.bytes - inside;
+        if (region.kind == RegionKind::Image) {
+            census.image += region.bytes;
+            continue;
+        }
+        if (region.kind == RegionKind::Mapped) {
+            census.arenaMapped += inside;
+            census.outsideMapped += outside;
+            continue;
+        }
+        census.arenaPrivate += inside;
+        if (outside == 0) continue;
+        census.outsidePrivate += outside;
+        const auto bucket = static_cast<std::size_t>(std::upper_bound(limits.begin(), limits.end(), outside) - limits.begin());
+        census.privateClassBytes[bucket] += outside;
+        ++census.privateClassRegions[bucket];
+        census.largestPrivate.push_back(outside);
+        std::sort(census.largestPrivate.begin(), census.largestPrivate.end(), std::greater<>());
+        if (census.largestPrivate.size() > CensusLargest) census.largestPrivate.pop_back();
+    }
+    return census;
+}
+
+std::string HostCensusLine(const AddressCensus& census) {
+    const auto mib = [](std::uint64_t bytes) { return std::to_string(bytes >> 20u) + " MiB"; };
+    static constexpr std::array<const char*, CensusSizeClasses> classes{"under 1 MiB", "1-16 MiB", "16-256 MiB", "256 MiB-1 GiB", "1 GiB or more"};
+    std::string line = "[host-census] " + std::to_string(census.regions) + " committed regions walked in " + std::to_string(static_cast<long long>(census.walkMs)) + " ms: guest arena " + mib(census.arenaPrivate) + " private and " + mib(census.arenaMapped) + " mapped; outside it " + mib(census.outsidePrivate) + " private, " + mib(census.outsideMapped) + " mapped, " + mib(census.image) + " in loaded images";
+    line += "; private outside the arena by region size:";
+    for (std::size_t bucket = 0; bucket < CensusSizeClasses; ++bucket) line += std::string(bucket == 0 ? " " : ", ") + classes[bucket] + " " + std::to_string(census.privateClassRegions[bucket]) + " regions " + mib(census.privateClassBytes[bucket]);
+    line += "; largest private regions outside the arena:";
+    for (std::size_t index = 0; index < census.largestPrivate.size(); ++index) line += std::string(index == 0 ? " " : ", ") + mib(census.largestPrivate[index]);
+    if (census.largestPrivate.empty()) line += " none";
+    line += census.heaps ? "; " + std::to_string(*census.heaps) + " process heaps " + mib(census.heapCommitted) + " committed, " + mib(census.heapAllocated) + " allocated" : std::string("; process heaps unknown");
+    line += "; resident: " + (census.privateResident ? mib(*census.privateResident) : std::string("unknown")) + " private, " + (census.sharedResident ? mib(*census.sharedResident) : std::string("unknown")) + " shared or file-backed";
+    line += "; graphics pipelines held " + std::to_string(census.graphicsPipelines) + "\n";
+    return line;
+}
+
+AddressCensus TakeHostCensus() {
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<AddressRegion> committed;
+    std::uint64_t arenaBase = 0, arenaBytes = 0;
+#ifdef _WIN32
+    {
+        std::uintptr_t base = 0;
+        std::size_t bytes = 0;
+        GuestArena::GuestArenaRange_nid_postfix(&base, &bytes);
+        arenaBase = base;
+        arenaBytes = bytes;
+    }
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    for (auto at = reinterpret_cast<std::uintptr_t>(system.lpMinimumApplicationAddress); at < reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress);) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) == 0 || info.RegionSize == 0) break;
+        if (info.State == MEM_COMMIT) committed.push_back({reinterpret_cast<std::uintptr_t>(info.BaseAddress), info.RegionSize, info.Type == MEM_IMAGE ? RegionKind::Image : info.Type == MEM_MAPPED ? RegionKind::Mapped : RegionKind::Private});
+        at = reinterpret_cast<std::uintptr_t>(info.BaseAddress) + info.RegionSize;
+    }
+#else
+    if (std::FILE* maps = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), maps) != nullptr) {
+            unsigned long long first = 0, last = 0, offset = 0, inode = 0;
+            char permissions[8]{};
+            char device[16]{};
+            if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu", &first, &last, permissions, &offset, device, &inode) != 6) continue;
+            committed.push_back({first, last - first, inode != 0 ? RegionKind::Mapped : RegionKind::Private});
+        }
+        std::fclose(maps);
+    }
+#endif
+    auto census = CensusOfRegions(committed, arenaBase, arenaBytes);
+#ifdef _WIN32
+    if (const DWORD count = GetProcessHeaps(0, nullptr); count != 0) {
+        std::vector<HANDLE> heaps(count);
+        const auto got = GetProcessHeaps(count, heaps.data());
+        std::uint64_t committedBytes = 0, allocatedBytes = 0;
+        for (DWORD index = 0; index < got && index < count; ++index) {
+            HEAP_SUMMARY summary{};
+            summary.cb = sizeof(summary);
+            if (!HeapSummary(heaps[index], 0, &summary)) continue;
+            committedBytes += summary.cbCommitted;
+            allocatedBytes += summary.cbAllocated;
+        }
+        census.heaps = got;
+        census.heapCommitted = committedBytes;
+        census.heapAllocated = allocatedBytes;
+    }
+    struct CountersEx2 {
+        PROCESS_MEMORY_COUNTERS_EX counters;
+        SIZE_T privateWorkingSetSize;
+        ULONG64 sharedCommitUsage;
+    } counters{};
+    counters.counters.cb = sizeof(counters);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0 && counters.privateWorkingSetSize != 0) {
+        census.privateResident = counters.privateWorkingSetSize;
+        census.sharedResident = counters.counters.WorkingSetSize > counters.privateWorkingSetSize ? counters.counters.WorkingSetSize - counters.privateWorkingSetSize : 0u;
+    }
+#else
+    if (std::FILE* status = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        std::uint64_t anonymousKb = 0, fileKb = 0, sharedKb = 0;
+        bool found = false;
+        while (std::fgets(line, sizeof(line), status) != nullptr) {
+            unsigned long long value = 0;
+            if (std::sscanf(line, "RssAnon: %llu kB", &value) == 1) { anonymousKb = value; found = true; }
+            else if (std::sscanf(line, "RssFile: %llu kB", &value) == 1) fileKb = value;
+            else if (std::sscanf(line, "RssShmem: %llu kB", &value) == 1) sharedKb = value;
+        }
+        std::fclose(status);
+        if (found) {
+            census.privateResident = anonymousKb * 1024u;
+            census.sharedResident = (fileKb + sharedKb) * 1024u;
+        }
+    }
+#endif
+    const auto store = Graphics::PipelineStoreTotals();
+    census.graphicsPipelines = store.cached > store.evicted ? store.cached - store.evicted : 0u;
+    census.walkMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return census;
+}
+
 void StartHostMemoryReporter() {
     if (!HostMemoryLineEnabled()) return;
     static std::once_flag started;
@@ -796,10 +927,18 @@ void StartHostMemoryReporter() {
         auto& reporter = hostMemoryReporter();
         reporter.thread = std::thread([&reporter] {
             std::unique_lock lock(reporter.mutex);
+            std::uint64_t ticks = 0;
+            std::uint64_t censusPrivate = 0;
             while (!reporter.wake.wait_for(lock, std::chrono::seconds(10), [&] { return reporter.stopping; })) {
                 lock.unlock();
                 try {
-                    AgcDriver::ProfilePrint_nid_no_patch("%s", HostMemoryLine(SampleHostMemory()).c_str());
+                    const auto sample = SampleHostMemory();
+                    AgcDriver::ProfilePrint_nid_no_patch("%s", HostMemoryLine(sample).c_str());
+                    const auto privateBytes = sample.privateBytes.value_or(0);
+                    if (ticks++ % 3u == 0u || privateBytes >= censusPrivate + (std::uint64_t{1} << 30u)) {
+                        censusPrivate = privateBytes;
+                        AgcDriver::ProfilePrint_nid_no_patch("%s", HostCensusLine(TakeHostCensus()).c_str());
+                    }
                 } catch (const std::exception&) {
                 }
                 lock.lock();
