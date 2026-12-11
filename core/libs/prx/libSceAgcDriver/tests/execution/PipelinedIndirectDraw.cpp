@@ -254,6 +254,48 @@ void IndirectDrawWaitsForItsQueuedRecordWrite() {
 
 }
 
+bool IndirectRequests() {
+    return std::getenv("APS5_NO_INDIRECT_PIPELINE_REQUESTS") == nullptr;
+}
+
+void IndirectDrawRequestsItsNewPipeline() {
+    FirstMemory.fill(Kept);
+    std::vector<std::uint32_t> commands;
+    AppendState(commands);
+    Append(commands, 0x69, {0x1e0, (1u << 30u) | (1u << 16u) | 1u});
+    AppendRecords(commands, Records.data());
+    AppendTarget(commands, FirstMemory, Clipped);
+    AppendIndirect(commands);
+    const auto before = AgcDriver::Graphics::HandoverPipelineTotals();
+    bool built = false;
+    {
+        std::unique_lock gpuLock(AgcDriver::GuestMemory::GpuMutex());
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        AgcDriver::Submit(&packet, 0);
+        const auto start = std::chrono::steady_clock::now();
+        const auto patience = IndirectRequests() ? std::chrono::seconds(10) : std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() - start < patience) {
+            if (AgcDriver::Graphics::HandoverPipelineTotals().constructedForRequests > before.constructedForRequests) {
+                built = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    Finish();
+    Flush(FirstMemory);
+    const auto after = AgcDriver::Graphics::HandoverPipelineTotals();
+    const auto counts = " (" + std::to_string(after.requested - before.requested) + " requested, " + std::to_string(after.resident - before.resident) + " resident, " + std::to_string(after.constructedForRequests - before.constructedForRequests) + " built for requests, " + std::to_string(after.createdAtUse - before.createdAtUse) + " built at use, " + std::to_string(after.createdLocked - before.createdLocked) + " under the GPU mutex)";
+    if (IndirectRequests()) {
+        Require(built && after.requested == before.requested + 1u, "an indirect draw whose pipeline is new did not have it built by a hand-over request while the committer waited" + counts);
+        Require(after.createdAtUse == before.createdAtUse && after.createdLocked == before.createdLocked, "the committer built the requested pipeline of an indirect draw itself" + counts);
+    } else {
+        Require(!built && after.requested == before.requested && after.createdAtUse == before.createdAtUse + 1u, "with APS5_NO_INDIRECT_PIPELINE_REQUESTS the committer did not build the indirect draw's pipeline at use" + counts);
+    }
+    Require(Covered(FirstMemory) != 0, "the indirect draw with a new pipeline wrote nothing");
+    std::printf("indirect draw with a new pipeline%s\n", counts.c_str());
+}
+
 int main() {
 #ifdef _WIN32
     _putenv_s("APS5_PIPELINED_DRAWS", "1");
@@ -271,7 +313,10 @@ int main() {
         const auto before = HandoverRequests();
         IndirectDrawsQueueBehindTheCommitter();
         IndirectDrawWaitsForItsQueuedRecordWrite();
-        Require(HandoverRequests() == before, "a pipelined indirect draw asked for a hand-over pipeline build (" + std::to_string(HandoverRequests() - before) + " requests or refusals)");
+        const auto asked = HandoverRequests() - before;
+        if (IndirectRequests()) Require(asked >= 2u, "the pipelined indirect draws did not ask for their pipeline at hand-over (" + std::to_string(asked) + " requests or refusals)");
+        else Require(asked == 0u, "with APS5_NO_INDIRECT_PIPELINE_REQUESTS a pipelined indirect draw asked for a hand-over pipeline build (" + std::to_string(asked) + " requests or refusals)");
+        IndirectDrawRequestsItsNewPipeline();
         AgcDriverShutdown_nid_postfix();
         std::puts("pipelined indirect draw tests passed");
         return 0;

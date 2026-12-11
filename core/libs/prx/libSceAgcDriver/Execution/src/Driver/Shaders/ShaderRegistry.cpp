@@ -2495,6 +2495,21 @@ public:
         return PrebuildSlot().load();
     }
 
+    static RegistrationPreparePool& Requests() {
+        static auto* pool = [] {
+            const char* text = std::getenv("APS5_PIPELINE_REQUEST_THREADS");
+            std::lock_guard lifecycle(Lifecycle());
+            auto* created = new RegistrationPreparePool(Closing() ? 0u : text != nullptr ? std::max(1u, static_cast<unsigned>(std::strtoul(text, nullptr, 10))) : std::max(2u, std::thread::hardware_concurrency() / 4u));
+            RequestsSlot().store(created);
+            return created;
+        }();
+        return *pool;
+    }
+
+    static RegistrationPreparePool* ExistingRequests() {
+        return RequestsSlot().load();
+    }
+
     static unsigned LiveWorkers() {
         return liveWorkers.load(std::memory_order_acquire);
     }
@@ -2507,7 +2522,7 @@ public:
 
     static std::optional<std::size_t> Pending() {
         std::size_t pending = 0;
-        for (auto* pool : {Existing(), ExistingPrebuild()}) {
+        for (auto* pool : {Existing(), ExistingPrebuild(), ExistingRequests()}) {
             if (pool == nullptr) continue;
             std::unique_lock lock(pool->mutex, std::try_to_lock);
             if (!lock.owns_lock()) return std::nullopt;
@@ -2517,14 +2532,15 @@ public:
     }
 
     static void CloseAll() {
-        std::array<RegistrationPreparePool*, 2> pools{};
+        std::array<RegistrationPreparePool*, 3> pools{};
         {
             std::lock_guard lifecycle(Lifecycle());
             Closing() = true;
-            pools = {Existing(), ExistingPrebuild()};
+            pools = {Existing(), ExistingPrebuild(), ExistingRequests()};
         }
         if (pools[0] != nullptr) pools[0]->Close(false);
         if (pools[1] != nullptr) pools[1]->Close(true);
+        if (pools[2] != nullptr) pools[2]->Close(true);
     }
 
 private:
@@ -2544,6 +2560,11 @@ private:
     }
 
     static std::atomic<RegistrationPreparePool*>& PrebuildSlot() {
+        static std::atomic<RegistrationPreparePool*> slot{nullptr};
+        return slot;
+    }
+
+    static std::atomic<RegistrationPreparePool*>& RequestsSlot() {
         static std::atomic<RegistrationPreparePool*> slot{nullptr};
         return slot;
     }
@@ -3012,12 +3033,19 @@ void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset
     throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
 }
 
+bool PipelineRequestPool() {
+    static const bool separate = std::getenv("APS5_NO_PIPELINE_REQUEST_POOL") == nullptr;
+    return separate;
+}
+
 bool SubmitPipelinePrebuild(std::function<void()> task) {
+    if (PipelineRequestPool()) return RegistrationPreparePool::Requests().Offer(task, false);
     return RegistrationPreparePool::Prebuild().Offer(task, true);
 }
 
 void AwaitLibraryPrebuilds() {
     if (auto* pool = RegistrationPreparePool::ExistingPrebuild()) pool->AwaitSubmitted();
+    if (auto* pool = RegistrationPreparePool::ExistingRequests()) pool->AwaitSubmitted();
 }
 
 void CloseRegistrationPreparation() {
@@ -3280,6 +3308,7 @@ std::vector<std::array<std::uint64_t, 2>> Driver::PreparedEntryHashes(const Shad
 
 std::array<std::uint64_t, 4> Driver::PrebuiltLibraries() {
     if (auto* pool = RegistrationPreparePool::ExistingPrebuild()) pool->AwaitSubmitted();
+    if (auto* pool = RegistrationPreparePool::ExistingRequests()) pool->AwaitSubmitted();
     const auto localDevice = device.Load();
     if (localDevice == nullptr) return {};
     return Graphics::PipelineLibraryCountersOf(localDevice->Device()).built;
@@ -3288,6 +3317,7 @@ std::array<std::uint64_t, 4> Driver::PrebuiltLibraries() {
 std::uint64_t Driver::SettledPipelineLibraryWork() {
     AwaitRegistrationPreparation();
     if (auto* pool = RegistrationPreparePool::ExistingPrebuild()) pool->AwaitSubmitted();
+    if (auto* pool = RegistrationPreparePool::ExistingRequests()) pool->AwaitSubmitted();
     const auto localDevice = device.Load();
     if (localDevice == nullptr) return 0;
     Graphics::WaitForOptimizedPipelines(localDevice->Device());

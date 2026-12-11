@@ -265,8 +265,8 @@ struct Held {
     std::shared_ptr<Gate> committer = std::make_shared<Gate>();
 
     Held() {
-        AgcDriver::DriverDetail::SubmitComputePrebuild([gate = pool] { gate->Pass(); });
-        WaitFor([&] { return pool->entered.load(std::memory_order_acquire); }, [&] { return std::string("the prebuild pool did not start the task that holds it"); });
+        Require(AgcDriver::DriverDetail::SubmitPipelinePrebuild([gate = pool] { gate->Pass(); }), "the pool that builds hand-over requests refused the task that holds it");
+        WaitFor([&] { return pool->entered.load(std::memory_order_acquire); }, [&] { return std::string("the pool that builds hand-over requests did not start the task that holds it"); });
         AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([gate = committer] { gate->Pass(); }, {});
         WaitFor([&] { return committer->entered.load(std::memory_order_acquire); }, [&] { return std::string("the committer did not start the item that holds it"); });
     }
@@ -374,6 +374,32 @@ std::uint64_t RacedRelease() {
 
 }
 
+std::uint64_t BehindCompute() {
+    constexpr std::size_t Count = 8;
+    const auto draws = Combinations(Count, 2);
+    const auto before = AgcDriver::Graphics::HandoverPipelineTotals();
+    auto compute = std::make_shared<Gate>();
+    auto committer = std::make_shared<Gate>();
+    AgcDriver::DriverDetail::SubmitComputePrebuild([gate = compute] { gate->Pass(); });
+    WaitFor([&] { return compute->entered.load(std::memory_order_acquire); }, [&] { return std::string("the prebuild pool did not start the compute task that holds it"); });
+    AgcDriver::DriverDetail::DrawPipeline::Queue0().Enqueue([gate = committer] { gate->Pass(); }, {});
+    WaitFor([&] { return committer->entered.load(std::memory_order_acquire); }, [&] { return std::string("the committer did not start the item that holds it"); });
+    auto commands = Draws(draws);
+    Submit(commands);
+    WaitFor([&] { return Since(before).prebuilt >= Count; }, [&] {
+        compute->Open();
+        committer->Open();
+        return std::string("hand-over requests waited behind a compute prebuild that held the prebuild pool: " + Describe(Since(before)));
+    });
+    compute->Open();
+    committer->Open();
+    AgcDriverWaitIdle_nid_postfix();
+    const auto after = Since(before);
+    std::cout << Describe(after) << '\n';
+    Require(after.requested == Count && after.constructedForRequests == Count && after.createdAtUse == 0, "each new combination must be built by its request while a compute prebuild holds the prebuild pool: " + Describe(after));
+    return CheckPixels(draws);
+}
+
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     try {
@@ -388,6 +414,7 @@ int main(int argc, char** argv) {
         else if (Linear) pixels = LinearTargetDraws();
         else if (mode == "--stalled") pixels = StalledPool();
         else if (mode == "--race") pixels = RacedRelease();
+        else if (mode == "--behind-compute") pixels = BehindCompute();
         else pixels = HandedOverOnce();
         AgcDriverShutdown_nid_postfix();
         std::cout << "hand-over pipeline test passed, pixels 0x" << std::hex << pixels << '\n';
