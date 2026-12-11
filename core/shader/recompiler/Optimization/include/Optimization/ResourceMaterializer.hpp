@@ -51,6 +51,7 @@ struct ResolvedImageTables {
     std::vector<ImageTableSamplerElement> samplers;
     std::vector<ImageTablePoisonRecord> poison;
     std::uint32_t faults = 0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> baseHeaders;
 
     bool operator==(const ResolvedImageTables& other) const = default;
 };
@@ -64,6 +65,7 @@ struct ImageTableReuseCounts {
     std::uint64_t resolutions = 0;
     std::uint64_t resolutionsShared = 0;
     std::uint64_t resolutionCalls = 0;
+    std::uint64_t resolutionsMoved = 0;
 };
 
 struct RuntimeImageModeMatch {

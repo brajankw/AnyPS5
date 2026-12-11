@@ -524,6 +524,7 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> resolutions{0};
     std::atomic<std::uint64_t> resolutionsShared{0};
     std::atomic<std::uint64_t> resolutionCalls{0};
+    std::atomic<std::uint64_t> resolutionsMoved{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -2142,6 +2143,11 @@ bool VerifyTableResolutionReuse() {
     return verify;
 }
 
+bool MovedTableResolutionReuse() {
+    static const bool enabled = std::getenv("APS5_NO_MOVED_TABLE_RESOLUTION_REUSE") == nullptr;
+    return enabled;
+}
+
 struct TableImageInput {
     std::uint32_t resource = 0;
     bool reducing = false;
@@ -2330,6 +2336,23 @@ bool sameColumns(const std::vector<ImageTableColumnSnapshot>& left, const std::v
     }
     return true;
 }
+
+template <typename T>
+bool sameValues(const SharedValues<T>& left, const SharedValues<T>& right) {
+    return left.Shares(right) || (left.size() == right.size() && left.Hash() == right.Hash() && std::equal(left.begin(), left.end(), right.begin()));
+}
+
+bool sameColumnsMoved(const std::vector<ImageTableColumnSnapshot>& left, const std::vector<ImageTableColumnSnapshot>& right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); index++) {
+        const auto& a = left[index];
+        const auto& b = right[index];
+        if (a.size != b.size || a.records != b.records || a.keys != b.keys || a.fault != b.fault || a.outside != b.outside || a.nested != b.nested || a.pointerKeyed != b.pointerKeyed || a.resourceViews != b.resourceViews || !sameValues(a.pointers, b.pointers) || !sameValues(a.codes, b.codes) || !sameValues(a.words, b.words)) return false;
+    }
+    return true;
+}
+
+constexpr std::uint32_t NestedColumn = 0x80000000u;
 
 std::size_t resolutionFootprint(const ResolvedImageTables& resolved, const std::vector<ImageTableColumnSnapshot>& tables) {
     std::size_t footprint = heldWords(resolved.map) + heldWords(resolved.elements) + heldWords(resolved.samplers) + heldWords(resolved.poison) + heldWords(tables);
@@ -2522,6 +2545,8 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     DenseScratchMap records(threadScratch<DenseSlot, TableRecordsTag>(), recordCodes);
     DenseScratchMap nestedRecords(threadScratch<DenseSlot, NestedRecordsTag>(), tables.nested.size());
     const auto fill = [&](auto&& self, std::uint32_t resource, std::uint32_t table, bool sampler, const ImageTableColumnSnapshot& column, std::uint32_t header) -> void {
+        const bool nestedColumn = !tables.nested.empty() && &column >= tables.nested.data() && &column < tables.nested.data() + tables.nested.size();
+        out.baseHeaders.push_back({header, nestedColumn ? NestedColumn | static_cast<std::uint32_t>(&column - tables.nested.data()) : static_cast<std::uint32_t>(&column - tables.tables.data())});
         out.map[header + Abi::TableKeyCount] = column.keys;
         out.map[header + Abi::TableSizeLow] = static_cast<std::uint32_t>(column.size);
         out.map[header + Abi::TableSizeHigh] = static_cast<std::uint32_t>(column.size >> 32u);
@@ -2659,6 +2684,25 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
         totals.resolutionsShared.fetch_add(1, std::memory_order_relaxed);
         if (VerifyTableResolutionReuse() && resolveImageTables(info, snapshot, 0u, gcn) != *shared) throw std::runtime_error("a shared image table resolution differs from resolving the table again");
         return shared;
+    }
+    if (MovedTableResolutionReuse()) {
+        std::shared_ptr<const ResolvedImageTables> moved;
+        {
+            std::lock_guard lock(memo.mutex);
+            const auto found = std::find_if(memo.entries.begin(), memo.entries.end(), [&](const ResolutionMemoEntry& entry) { return sameInputs(entry.inputs, hash, gcn, info, reducing) && sameColumnsMoved(entry.tables, snapshot.tables.tables) && sameColumnsMoved(entry.nested, snapshot.tables.nested); });
+            if (found != memo.entries.end()) moved = found->resolved;
+        }
+        if (moved != nullptr) {
+            auto copy = std::make_shared<ResolvedImageTables>(*moved);
+            for (const auto& [header, column] : copy->baseHeaders) {
+                const auto& source = (column & NestedColumn) != 0u ? snapshot.tables.nested.at(column & ~NestedColumn) : snapshot.tables.tables.at(column);
+                copy->map.at(header + ImageTableAbi::TableBaseLow) = static_cast<std::uint32_t>(source.base);
+                copy->map.at(header + ImageTableAbi::TableBaseHigh) = static_cast<std::uint32_t>(source.base >> 32u);
+            }
+            totals.resolutionsMoved.fetch_add(1, std::memory_order_relaxed);
+            if (VerifyTableResolutionReuse() && resolveImageTables(info, snapshot, 0u, gcn) != *copy) throw std::runtime_error("an image table resolution reused for moved tables differs from resolving the tables again");
+            return copy;
+        }
     }
     auto resolved = std::make_shared<const ResolvedImageTables>(resolveImageTables(info, snapshot, memoKey, gcn));
     totals.resolutions.fetch_add(1, std::memory_order_relaxed);
@@ -3815,7 +3859,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.resolutionsMoved.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {

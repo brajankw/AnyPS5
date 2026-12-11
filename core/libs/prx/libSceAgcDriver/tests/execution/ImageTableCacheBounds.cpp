@@ -371,6 +371,42 @@ void TableMemo(const GuestBlock& block) {
     }
 }
 
+void TableMoved(const GuestBlock& block) {
+    const bool reuse = std::getenv("APS5_NO_MOVED_TABLE_RESOLUTION_REUSE") == nullptr && std::getenv("APS5_NO_TABLE_RESOLUTION_REUSE") == nullptr;
+    constexpr std::uint32_t Copied = 1024;
+    constexpr std::size_t OutputBytes = 256;
+    constexpr std::size_t Moves = 3;
+    auto* output = block.Bytes(OutputOffset);
+    for (std::uint32_t record = 0; record < Copied; ++record) {
+        SetRecord(block, record, Aliases * (1u + record % 15u));
+        for (std::uint32_t copy = 1; copy <= Moves; ++copy) SetRecord(block, record + copy * Copied, Aliases * (1u + record % 15u));
+    }
+    for (std::size_t slot = 1; slot <= Moves + 1u; ++slot) {
+        auto* srt = reinterpret_cast<std::uint32_t*>(block.Bytes(SrtOffset + slot * SrtBytes));
+        const auto heap = V(block.At(HeapOffset + static_cast<std::size_t>(slot - 1u) * Copied * Stride), Stride, Copied);
+        std::copy(heap.begin(), heap.end(), srt);
+    }
+    const auto run = [&](std::size_t slot) {
+        std::memset(output, 0, OutputBytes);
+        Dispatch(block, slot);
+        AgcDriver::GuestMemory::FlushGpuWrites(block.At(OutputOffset), OutputBytes);
+        return std::vector<std::uint8_t>(output, output + OutputBytes);
+    };
+    const auto first = run(1);
+    Require(std::ranges::any_of(first, [](std::uint8_t byte) { return byte != 0u; }), "image table moved: the first dispatch wrote nothing");
+    const auto before = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto memoBefore = ShaderRecompiler::ResultMemoTotals();
+    for (std::size_t slot = 2; slot <= Moves + 1u; ++slot) Require(run(slot) == first, "image table moved: the dispatch through the copy of the table at slot " + std::to_string(slot) + " wrote other values");
+    const auto after = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto memoAfter = ShaderRecompiler::ResultMemoTotals();
+    const auto moved = after.resolutionsMoved - before.resolutionsMoved;
+    const auto resolved = after.resolutions - before.resolutions;
+    std::printf("image table moved (%s): %llu resolutions reused for moved tables, %llu resolved again, %llu memo patches rebuilding tables, %.2f ms patching, %.2f ms materializing, %llu patch mismatches\n", reuse ? "reused" : "resolved again", static_cast<unsigned long long>(moved), static_cast<unsigned long long>(resolved), static_cast<unsigned long long>(memoAfter.tablePatches - memoBefore.tablePatches), static_cast<double>(memoAfter.patchNanoseconds - memoBefore.patchNanoseconds) / 1e6, static_cast<double>(memoAfter.populateNanoseconds - memoBefore.populateNanoseconds) / 1e6, static_cast<unsigned long long>(memoAfter.mismatches - memoBefore.mismatches));
+    Require(memoAfter.mismatches == memoBefore.mismatches, "image table moved: a patched result differs from materializing it in full");
+    if (reuse) Require(moved >= Moves && resolved == 0u, "image table moved: tables that only moved were resolved again instead of reusing the resolution of the copy");
+    else Require(moved == 0u && resolved >= Moves, "image table moved: with APS5_NO_MOVED_TABLE_RESOLUTION_REUSE a moved table reused a resolution");
+}
+
 void Draw(const GuestBlock& block, std::size_t key) {
     const auto color = block.At(OutputOffset);
     const auto vertex = block.At(VertexOffset);
@@ -690,6 +726,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--vouched-lookups") {
             VouchedLookups(block);
             AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--table-moved") {
+            TableMoved(block);
+            AgcDriverShutdown_nid_postfix();
+            std::puts("image table moved test passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--table-memo") {
