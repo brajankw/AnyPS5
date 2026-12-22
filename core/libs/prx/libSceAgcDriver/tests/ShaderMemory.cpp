@@ -6954,6 +6954,46 @@ void verifyAdjustedTableSamplerDword3() {
     expectFailure([&] { static_cast<void>(GetResourcePlan(TableRequest(tableSampler(0xf0800f08u), userData))); }, "GetSamplerResource dword 0 is not a valid runtime value", "adjusted table sampler: an image_sample whose table S# dword 3 holds a ballot was accepted");
 }
 
+void verifyEvaluableAdjustedSamplerDirect() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{});
+    guest.heap[1] = {0x00000092u, 0x00fff000u, 0x05500000u, 0u, 0u, 0u, 0u, 0u};
+    FillTableSrt(guest, guest.heap.data(), 0u, static_cast<std::uint32_t>(sizeof(guest.heap)));
+    const auto image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    std::copy(image.begin(), image.end(), guest.srt.begin() + 4);
+    guest.srt[16] = 2u;
+    const auto userData = TableUserData(guest);
+    const auto program = [](std::initializer_list<std::uint32_t> samples) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf40c0500u, 0xfa000010u, 0xf4080700u, 0xfa000030u, 0xf4000400u, 0xfa000040u, 0x8f108410u, 0xf4280202u, 0x20000000u, 0x7d840080u, 0x8720ff6au, 0x000000ffu, 0x8f208c20u, 0x880b200bu};
+        for (const auto sample : samples) code.insert(code.end(), {sample, 0x00450000u});
+        code.insert(code.end(), {0xe0700000u, 0x80070000u, 0xbf810000u});
+        return code;
+    };
+    constexpr std::uint32_t Plain = 0xf0800f08u;
+    constexpr std::uint32_t Adjusted = Plain | 1u;
+    constexpr std::uint32_t AdjustedCompare = 0xf0a00109u;
+    for (const bool bindless : {false, true}) {
+        for (const auto sample : {Adjusted, AdjustedCompare}) {
+            const auto code = program({sample});
+            auto request = TableRequest(code, userData);
+            request.target.bindlessImages = bindless;
+            const auto plan = GetResourcePlan(request);
+            require(plan->info.samplers.size() == 1u && plan->info.samplers[0].table == NoTable && !plan->descriptorSources.at(plan->info.samplers[0].source).tableColumn.has_value(), "evaluable adjusted sampler: an S# the SRT walker evaluates, with a ballot in the reserved bits of dword 3, was planned through a sampler table");
+            const auto compiled = CompileTable(request);
+            const auto& words = compiled.capture->snapshot.samplers.at(0).dwords;
+            require(std::equal(words.begin(), words.begin() + 4, guest.heap[1].begin()) && !compiled.result->spirv.empty(), "evaluable adjusted sampler: the direct sampler does not hold its record");
+        }
+        for (const auto& samples : {std::initializer_list<std::uint32_t>{Plain}, std::initializer_list<std::uint32_t>{Plain, Adjusted}, std::initializer_list<std::uint32_t>{Adjusted, Plain}}) {
+            const auto code = program(samples);
+            auto request = TableRequest(code, userData);
+            request.target.bindlessImages = bindless;
+            expectFailure([&] { static_cast<void>(GetResourcePlan(request)); }, "GetSamplerResource dword 3 is not a valid runtime value", "evaluable adjusted sampler: a plain sample dropped a ballot from the reserved bits of dword 3");
+        }
+    }
+}
+
 void verifySelectedRecordUniformIndex() {
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
@@ -14279,6 +14319,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--selected-records-direct-pair-limit") {
             verifySelectedRecordsWithinLimits(true, true);
             std::cout << "Direct samplers count toward the sampled pair limit beside selected image-table records\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--evaluable-adjusted-sampler") {
+            verifyEvaluableAdjustedSamplerDirect();
+            std::cout << "Evaluable adjusted sampler passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--sampler-limits") {
