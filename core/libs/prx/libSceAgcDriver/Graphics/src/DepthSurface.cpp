@@ -274,9 +274,7 @@ bool mayOverlapDepthGuard(std::uint64_t address, std::uint64_t bytes) {
     struct SpansStorage {};
     auto& spans = HostThreadLocal<GuardSpans, SpansStorage>();
     if (spans.Generation() != depthGuardGeneration().load(std::memory_order_acquire)) {
-        std::shared_lock lock(depthGuardMutex(), std::defer_lock);
-        if (!GuestMemory::RefusingWaits()) lock.lock();
-        else if (!lock.try_lock()) return true;
+        std::shared_lock lock(depthGuardMutex());
         spans.Fill(depthGuardGeneration().load(std::memory_order_relaxed), depthGuards());
         NoteGuardSpans(GuardSpanEvent::Refill);
     }
@@ -286,9 +284,7 @@ bool mayOverlapDepthGuard(std::uint64_t address, std::uint64_t bytes) {
     }
     NoteGuardSpans(GuardSpanEvent::Clear);
     if (!VerifyGuardSpans()) return false;
-    std::shared_lock lock(depthGuardMutex(), std::defer_lock);
-    if (!GuestMemory::RefusingWaits()) lock.lock();
-    else if (!lock.try_lock()) return true;
+    std::shared_lock lock(depthGuardMutex());
     const bool overlapped = std::ranges::any_of(depthGuards(), [&](const auto& range) { return address < range.address + range.bytes && range.address < address + bytes; });
     const auto generation = depthGuardGeneration().load(std::memory_order_relaxed);
     if (overlapped && generation != spans.Generation()) spans.Fill(generation, depthGuards());
@@ -4460,12 +4456,10 @@ void noteStalePlane(std::uint64_t begin, std::uint64_t end) {
     if (first) UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
-bool overlapsStalePlane(std::uint64_t begin, std::uint64_t end, bool mayWait = true) {
+bool overlapsStalePlane(std::uint64_t begin, std::uint64_t end) {
     auto& planes = stalePlanes();
     if (begin >= planes.end.load(std::memory_order_acquire) || planes.begin.load(std::memory_order_acquire) >= end) return false;
-    std::unique_lock lock(planes.mutex, std::defer_lock);
-    if (mayWait) lock.lock();
-    else if (!lock.try_lock()) return true;
+    std::lock_guard lock(planes.mutex);
     return std::any_of(planes.ranges.begin(), planes.ranges.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
 }
 
@@ -4697,17 +4691,6 @@ void proveOverwrittenPlanes(std::uint64_t address, std::size_t bytes) {
     for (const auto& surface : surfaces()) {
         if (surface->sampling.overwriteStencil && surface->active->load(std::memory_order_acquire) && surface->Overlaps(address, bytes)) surface->ProveOverwrite();
     }
-}
-
-bool ResidentDepthReadMayWait(std::uint64_t address, std::size_t bytes) {
-    if (bytes == 0u) return false;
-    if (pendingOverwriteProofs().load(std::memory_order_acquire) != 0u) return true;
-    return anyDepthGuard().load(std::memory_order_acquire) && mayOverlapDepthGuard(address, bytes);
-}
-
-bool DepthPlanesMayFlush(std::uint64_t address, std::size_t bytes) {
-    const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
-    return overlapsStalePlane(address, end, !GuestMemory::RefusingWaits());
 }
 
 void RequireNoResidentDepthRead_nid_no_patch(std::uint64_t address, std::size_t bytes, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, bool allowPublication, DepthReadCause cause) {
